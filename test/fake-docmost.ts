@@ -35,7 +35,7 @@ export type FakeRevision = { id: string; title: string; content: EditorNode; cre
 
 export type FakeMember = { id: string; name: string; email?: string; role?: string };
 
-export type FakeSpace = { id: string; name: string; slug: string };
+export type FakeSpace = { id: string; name: string; slug: string; description?: string | null };
 
 export type FakeComment = {
   id: string;
@@ -52,7 +52,16 @@ export type FakeComment = {
 
 export type FakeRequest = { endpoint: string; body: Record<string, unknown> };
 
-export type FakeUpload = { fields: string[]; pageId: string; fileName: string; type: string; bytes: Uint8Array };
+export type FakeUpload = {
+  id: string;
+  fields: string[];
+  pageId: string;
+  fileName: string;
+  type: string;
+  bytes: Uint8Array;
+  createdAt: string;
+  deleted?: boolean;
+};
 
 export type FakeZipEntry = { name: string; contents: Uint8Array };
 
@@ -679,6 +688,41 @@ export const startFakeDocmost = async (
     send(response, 200, { data: commentView(comment) });
   };
 
+  const handleSpaceWrite = (endpoint: string, body: Record<string, unknown>, response: ServerResponse) => {
+    const space = spaces.find((candidate) => candidate.id === body.spaceId);
+    if (endpoint === '/spaces/update' && space === undefined) {
+      send(response, 404, { message: 'Space not found' });
+      return;
+    }
+    if (endpoint === '/spaces/update' && !spaceAdmin) {
+      send(response, 403, { message: 'Forbidden' });
+      return;
+    }
+    if (typeof body.slug === 'string' && spaces.some((other) => other !== space && other.slug === body.slug)) {
+      send(response, 400, { message: 'Space slug exists. Please use a unique space slug' });
+      return;
+    }
+    const fields = {
+      ...(typeof body.name === 'string' ? { name: body.name } : {}),
+      ...(typeof body.slug === 'string' ? { slug: body.slug } : {}),
+      ...(typeof body.description === 'string' ? { description: body.description } : {}),
+    };
+    if (space !== undefined) {
+      Object.assign(space, fields);
+      send(response, 200, { data: { ...space, homePage: null } });
+      return;
+    }
+    const created: FakeSpace = {
+      id: `space-${spaces.length + 1}`,
+      name: '',
+      slug: '',
+      description: null,
+      ...fields,
+    };
+    spaces.push(created);
+    send(response, 200, { data: { ...created, workspaceId: WORKSPACE.id, creatorId: ACCOUNT.id } });
+  };
+
   const handle = (
     endpoint: string,
     body: Record<string, unknown>,
@@ -850,6 +894,24 @@ export const startFakeDocmost = async (
       send(response, 200, { data: cursorPage(labelled, body) });
       return;
     }
+    if (endpoint === '/spaces/create' || endpoint === '/spaces/update') {
+      handleSpaceWrite(endpoint, body, response);
+      return;
+    }
+    if (endpoint === '/attachments/delete') {
+      const upload = uploads.find((candidate) => candidate.id === body.attachmentId && !candidate.deleted);
+      if (upload === undefined) {
+        send(response, 404, { message: 'File not found' });
+        return;
+      }
+      if (!spaceAdmin) {
+        send(response, 403, { message: 'Only space admins can delete files' });
+        return;
+      }
+      upload.deleted = true;
+      send(response, 200, { data: null });
+      return;
+    }
     if (endpoint === '/spaces/export') {
       const space = spaces.find((candidate) => candidate.id === body.spaceId);
       if (!spaceAdmin) {
@@ -955,6 +1017,24 @@ export const startFakeDocmost = async (
           body,
         ),
       });
+      return;
+    }
+    if (endpoint === '/pages/attachments') {
+      const attachments = uploads
+        .filter((upload) => upload.pageId === page.id && !upload.deleted)
+        .sort((first, second) => byNewest(first.createdAt, second.createdAt))
+        .map((upload) => ({
+          id: upload.id,
+          fileName: upload.fileName,
+          fileSize: String(upload.bytes.byteLength),
+          mimeType: upload.type,
+          type: 'file',
+          pageId: page.id,
+          createdAt: upload.createdAt,
+          creator: { id: ACCOUNT.id, name: ACCOUNT.name, avatarUrl: null },
+          url: `/api/files/${upload.id}/${encodeURIComponent(upload.fileName)}`,
+        }));
+      send(response, 200, { data: cursorPage(attachments, body) });
       return;
     }
     if (endpoint === '/pages/labels') {
@@ -1242,7 +1322,10 @@ export const startFakeDocmost = async (
       return;
     }
     const id = `attachment-${uploads.length + 1}`;
+    clock += 1000;
     uploads.push({
+      id,
+      createdAt: new Date(clock).toISOString(),
       fields: [...form.keys()],
       pageId: page.id,
       fileName: file.name,

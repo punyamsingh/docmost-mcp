@@ -120,7 +120,7 @@ test('imports one .md file under parentPageId', async (t) => {
   const filePath = join(await tempDir(), 'deploy.md');
   await writeFile(filePath, '# Deploying\n\nRun the script.');
 
-  const result = await server.call('import_pages', { path: filePath, parentPageId: 'Sp1' });
+  const result = await server.call('import_files', { path: filePath, parentPageId: 'Sp1' });
   assert.equal(result.isError, false, result.text);
   const imported = importResultSchema.parse(JSON.parse(result.text));
   assert.deepEqual(imported, {
@@ -143,7 +143,7 @@ test('zips a folder, imports it nested by folder, and moves it under the parent'
   await writeFile(join(folder, 'guide', 'diagram.png'), new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
   await writeFile(join(folder, '.DS_Store'), 'junk');
 
-  const result = await server.call('import_pages', { path: folder, parentPageId: 'p1' });
+  const result = await server.call('import_files', { path: folder, parentPageId: 'p1' });
   assert.equal(result.isError, false, result.text);
   const imported = importResultSchema.parse(JSON.parse(result.text));
   assert.deepEqual(imported, {
@@ -176,7 +176,7 @@ test('imports a .zip to the space root with every new root page', async (t) => {
     ]),
   );
 
-  const result = await server.call('import_pages', { path: zipPath, spaceId: SPACE_ID });
+  const result = await server.call('import_files', { path: zipPath, spaceId: SPACE_ID });
   assert.equal(result.isError, false, result.text);
   const imported = importResultSchema.parse(JSON.parse(result.text));
   assert.deepEqual(
@@ -199,7 +199,7 @@ test('returns the task id when the import is still running after the wait', asyn
   const zipPath = join(await tempDir(), 'big.zip');
   await writeFile(zipPath, makeZip([{ name: 'big.md', contents: Buffer.from('Big.') }]));
 
-  const result = await server.call('import_pages', { path: zipPath, spaceId: SPACE_ID });
+  const result = await server.call('import_files', { path: zipPath, spaceId: SPACE_ID });
   assert.equal(result.isError, false, result.text);
   assert.deepEqual(JSON.parse(result.text), {
     fileTaskId: 'file-task-1',
@@ -217,16 +217,16 @@ test('refuses a failed task, a missing path and Enterprise-only file types', asy
   await writeFile(docxPath, 'PK');
   await writeFile(otherPath, 'notes');
 
-  const missing = await server.call('import_pages', { path: join(folder, 'nope.md'), spaceId: SPACE_ID });
+  const missing = await server.call('import_files', { path: join(folder, 'nope.md'), spaceId: SPACE_ID });
   assert.equal(missing.isError, true);
   assert.match(missing.text, /nothing at .*nope\.md\. Nothing was created/);
-  const docx = await server.call('import_pages', { path: docxPath, spaceId: SPACE_ID });
+  const docx = await server.call('import_files', { path: docxPath, spaceId: SPACE_ID });
   assert.equal(docx.isError, true);
   assert.match(docx.text, /\.docx files needs Docmost Enterprise/);
-  const other = await server.call('import_pages', { path: otherPath, spaceId: SPACE_ID });
+  const other = await server.call('import_files', { path: otherPath, spaceId: SPACE_ID });
   assert.equal(other.isError, true);
   assert.match(other.text, /takes a \.md, \.html or \.zip file or a folder/);
-  const empty = await server.call('import_pages', { path: await tempDir(), spaceId: SPACE_ID });
+  const empty = await server.call('import_files', { path: await tempDir(), spaceId: SPACE_ID });
   assert.equal(empty.isError, true);
   assert.match(empty.text, /holds no \.md or \.html files/);
   assert.equal(docmost.requests.filter((entry) => IMPORT_ENDPOINTS.includes(entry.endpoint)).length, 0);
@@ -234,7 +234,7 @@ test('refuses a failed task, a missing path and Enterprise-only file types', asy
   docmost.setImportMode('fail');
   const zipPath = join(folder, 'broken.zip');
   await writeFile(zipPath, makeZip([{ name: 'broken.md', contents: Buffer.from('Broken.') }]));
-  const failed = await server.call('import_pages', { path: zipPath, spaceId: SPACE_ID });
+  const failed = await server.call('import_files', { path: zipPath, spaceId: SPACE_ID });
   assert.equal(failed.isError, true);
   assert.match(failed.text, /could not import broken\.zip: File import failed: Unexpected end of archive/);
   assert.deepEqual(docmost.pages(), []);
@@ -246,7 +246,7 @@ test('returns the imported pages with moved: false when the move fails', async (
   const filePath = join(await tempDir(), 'deploy.md');
   await writeFile(filePath, 'Run the script.');
 
-  const result = await server.call('import_pages', { path: filePath, parentPageId: 'p1' });
+  const result = await server.call('import_files', { path: filePath, parentPageId: 'p1' });
   assert.equal(result.isError, false, result.text);
   const imported = importResultSchema.parse(JSON.parse(result.text));
   assert.deepEqual(imported.pages, [

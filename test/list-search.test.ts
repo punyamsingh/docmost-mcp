@@ -104,3 +104,51 @@ test('search_pages returns spaceId and updatedAt, and pages through results by o
     [0, 4],
   );
 });
+
+test('creates a space, then renames it and changes its slug and description as a space admin', async (t) => {
+  const { docmost, server } = await startHarness(t, []);
+
+  const created = await server.call('create_space', { name: 'Engineering', slug: 'eng' });
+  assert.equal(created.isError, false, created.text);
+  assert.deepEqual(JSON.parse(created.text), { id: 'space-2', name: 'Engineering', slug: 'eng', description: null });
+  assert.match((await server.call('list_spaces')).text, /Engineering/);
+
+  const taken = await server.call('create_space', { name: 'General two', slug: 'general' });
+  assert.equal(taken.isError, true);
+  assert.match(taken.text, /failed \(400\): Space slug exists/);
+
+  const refused = await server.call('update_space', { spaceId: 'space-2', name: 'Platform' });
+  assert.equal(refused.text, 'Docmost /spaces/update failed (403): Forbidden');
+
+  docmost.makeSpaceAdmin();
+  const updated = await server.call('update_space', {
+    spaceId: 'space-2',
+    name: 'Platform',
+    slug: 'platform',
+    description: 'Infra and tooling',
+  });
+  assert.equal(updated.isError, false, updated.text);
+  assert.deepEqual(JSON.parse(updated.text), {
+    id: 'space-2',
+    name: 'Platform',
+    slug: 'platform',
+    description: 'Infra and tooling',
+  });
+  assert.deepEqual(docmost.requests.filter((entry) => entry.endpoint === '/spaces/update').at(-1)?.body, {
+    spaceId: 'space-2',
+    name: 'Platform',
+    slug: 'platform',
+    description: 'Infra and tooling',
+  });
+});
+
+test('space writes refuse a bad slug or an empty update before calling Docmost', async (t) => {
+  const { docmost, server } = await startHarness(t, []);
+
+  const badSlug = await server.call('create_space', { name: 'Ops', slug: '-ops' });
+  assert.equal(badSlug.isError, true);
+  const empty = await server.call('update_space', { spaceId: SPACE_ID });
+  assert.equal(empty.isError, true);
+  assert.equal(empty.text, 'Provide at least one of name, slug or description.');
+  assert.equal(docmost.requests.filter((entry) => entry.endpoint.startsWith('/spaces/')).length, 0);
+});

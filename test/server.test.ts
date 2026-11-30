@@ -24,7 +24,7 @@ const statusWithHost = (url: string, host: string, token: string) =>
       .end(body);
   });
 
-test('lists the 33 tools with their annotations and sends the instructions', async (t) => {
+test('lists the 36 tools with their annotations and sends the instructions', async (t) => {
   const { docmost, server } = await startHarness(t, []);
   const { tools } = await server.client.listTools();
   const readOnly = { readOnlyHint: true, openWorldHint: true };
@@ -32,6 +32,8 @@ test('lists the 33 tools with their annotations and sends the instructions', asy
 
   assert.deepEqual(Object.fromEntries(tools.map((tool) => [tool.name, tool.annotations])), {
     list_spaces: readOnly,
+    create_space: { ...write, destructiveHint: false },
+    update_space: { ...write, destructiveHint: true, idempotentHint: true },
     list_pages: readOnly,
     search_pages: readOnly,
     get_page: readOnly,
@@ -42,8 +44,7 @@ test('lists the 33 tools with their annotations and sends the instructions', asy
     get_page_breadcrumbs: readOnly,
     get_current_user: readOnly,
     list_workspace_members: readOnly,
-    get_backlinks: readOnly,
-    list_page_labels: readOnly,
+    list_backlinks: readOnly,
     update_page_labels: { ...write, destructiveHint: false, idempotentHint: true },
     find_pages_by_label: readOnly,
     create_page: { ...write, destructiveHint: false },
@@ -61,9 +62,11 @@ test('lists the 33 tools with their annotations and sends the instructions', asy
     delete_comment: { ...write, destructiveHint: true },
     resolve_comment: { ...write, destructiveHint: false, idempotentHint: true },
     upload_attachment: { ...write, destructiveHint: false },
+    list_attachments: readOnly,
+    delete_attachment: { ...write, destructiveHint: true },
     export_page: { ...write, destructiveHint: false },
     export_space: { ...write, destructiveHint: false },
-    import_pages: { ...write, destructiveHint: false },
+    import_files: { ...write, destructiveHint: false },
   });
   assert.match(server.client.getInstructions() ?? '', /Read a page with get_page before changing it/);
   const packageJson = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));

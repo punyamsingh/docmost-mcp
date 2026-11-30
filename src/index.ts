@@ -176,6 +176,15 @@ const commentWriteAnnotations = {
   openWorldHint: true,
 };
 
+const spaceSlugSchema = z
+  .string()
+  .min(2)
+  .max(100)
+  .regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/)
+  .describe(
+    "The space's URL name, unique in the workspace: letters, numbers, hyphens and underscores, starting with a letter or number.",
+  );
+
 const exportFormatSchema = z.enum(['markdown', 'html']).describe('File format of the exported pages.');
 
 const outputPathSchema = z
@@ -215,6 +224,46 @@ const createServer = (): McpServer => {
       runTool(async (client) => {
         const { items, complete } = await client.listSpaces();
         return listResult(items, complete, 'spaces');
+      }),
+  );
+
+  server.registerTool(
+    'create_space',
+    {
+      title: 'Create a Docmost space',
+      description:
+        'Creates a space, which needs a workspace admin, with this account as its admin, and returns the space id the other tools take.',
+      inputSchema: {
+        name: z.string().min(2).max(100).describe('Space name.'),
+        slug: spaceSlugSchema,
+        description: z.string().optional().describe('Short description shown in the space list.'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    },
+    ({ name, slug, description }) =>
+      runTool(async (client) => toJson(await client.createSpace({ name, slug, description }))),
+  );
+
+  server.registerTool(
+    'update_space',
+    {
+      title: 'Update a Docmost space',
+      description:
+        "Renames a space or changes its slug or description, which needs space admin rights; a new slug changes the space's URL.",
+      inputSchema: {
+        spaceId: z.string().min(1).describe('Space id from list_spaces.'),
+        name: z.string().min(2).max(100).optional().describe('New space name.'),
+        slug: spaceSlugSchema.optional(),
+        description: z.string().optional().describe('New description; an empty string clears it.'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+    },
+    ({ spaceId, name, slug, description }) =>
+      runTool(async (client) => {
+        if (name === undefined && slug === undefined && description === undefined) {
+          throw new Error('Provide at least one of name, slug or description.');
+        }
+        return toJson(await client.updateSpace({ spaceId, name, slug, description }));
       }),
   );
 
@@ -298,7 +347,7 @@ const createServer = (): McpServer => {
     {
       title: 'Read a Docmost page',
       description:
-        "Returns a window of a page as Markdown along with its id, space, parent, URL and line counts, or just one heading's section, or only the page's headings with their line numbers.",
+        "Returns a window of a page as Markdown along with its id, space, parent, URL, labels and line counts, or just one heading's section, or only the page's headings with their line numbers.",
       inputSchema: {
         pageId: pageReferenceSchema,
         offset: z
@@ -334,9 +383,10 @@ const createServer = (): McpServer => {
           throw new Error('Pass outline or section, not both.');
         }
         const page = await client.getPage(pageId);
+        const labels = await client.listPageLabels(page.id);
         const totalLines = splitLines(page.markdown).length;
         if (outline) {
-          return toJson({ ...summarizePage(client, page), totalLines, outline: outlineOf(page.markdown) });
+          return toJson({ ...summarizePage(client, page), labels, totalLines, outline: outlineOf(page.markdown) });
         }
         const range = section === undefined ? undefined : findSection(outlineOf(page.markdown), section, totalLines);
         if (range !== undefined && offset !== undefined && (offset < range.line || offset > range.lastLine)) {
@@ -352,6 +402,7 @@ const createServer = (): McpServer => {
         );
         const header = toJson({
           ...summarizePage(client, page),
+          labels,
           ...(range === undefined
             ? {}
             : { section: { heading: range.heading, firstLine: range.line, lastLine: range.lastLine } }),
@@ -573,9 +624,9 @@ const createServer = (): McpServer => {
   );
 
   server.registerTool(
-    'get_backlinks',
+    'list_backlinks',
     {
-      title: 'Get Docmost page backlinks',
+      title: 'List Docmost page backlinks',
       description: 'Lists the pages that link to a page, or the pages it links to, most recently updated first.',
       inputSchema: {
         pageId: pageReferenceSchema,
@@ -589,20 +640,9 @@ const createServer = (): McpServer => {
     },
     ({ pageId, direction, limit, cursor }) =>
       runTool(async (client) => {
-        const { items, nextCursor } = await client.getBacklinks(pageId, direction, limit ?? 20, cursor);
+        const { items, nextCursor } = await client.listBacklinks(pageId, direction, limit ?? 20, cursor);
         return toJson({ pages: items.map((page) => summarizeLinkedPage(client, page)), nextCursor });
       }),
-  );
-
-  server.registerTool(
-    'list_page_labels',
-    {
-      title: 'List Docmost page labels',
-      description: 'Lists the labels on a page.',
-      inputSchema: { pageId: pageReferenceSchema },
-      annotations: readOnlyAnnotations,
-    },
-    ({ pageId }) => runTool(async (client) => toJson({ labels: await client.listPageLabels(pageId) })),
   );
 
   server.registerTool(
@@ -1013,6 +1053,31 @@ const createServer = (): McpServer => {
   );
 
   server.registerTool(
+    'list_attachments',
+    {
+      title: 'List Docmost page attachments',
+      description:
+        "Lists the files and images uploaded to a page, newest first, with each file's id, name, type, size, uploader and URL.",
+      inputSchema: { pageId: pageReferenceSchema, limit: listLimitSchema, cursor: cursorSchema },
+      annotations: readOnlyAnnotations,
+    },
+    ({ pageId, limit, cursor }) =>
+      runTool(async (client) => toJson(await client.listAttachments(pageId, limit ?? 20, cursor))),
+  );
+
+  server.registerTool(
+    'delete_attachment',
+    {
+      title: 'Delete a Docmost attachment',
+      description:
+        'Permanently deletes a file or image uploaded to a page, which needs space admin rights, leaving a broken image or link wherever the page still shows it.',
+      inputSchema: { attachmentId: z.string().min(1).describe('Attachment id from list_attachments.') },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+    },
+    ({ attachmentId }) => runTool(async (client) => toJson(await client.deleteAttachment(attachmentId))),
+  );
+
+  server.registerTool(
     'export_page',
     {
       title: 'Export a Docmost page to a file',
@@ -1062,7 +1127,7 @@ const createServer = (): McpServer => {
   );
 
   server.registerTool(
-    'import_pages',
+    'import_files',
     {
       title: 'Import files into Docmost',
       description:
@@ -1083,7 +1148,7 @@ const createServer = (): McpServer => {
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
     ({ path, spaceId, parentPageId }) =>
-      runTool(async (client) => toJson(await client.importPages({ path, spaceId, parentPageId }))),
+      runTool(async (client) => toJson(await client.importFiles({ path, spaceId, parentPageId }))),
   );
   return server;
 };
