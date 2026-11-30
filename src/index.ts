@@ -3,7 +3,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import { loadConfig, loadHttpConfig, packageVersion } from './config.js';
+import { loadConfig, loadHttpConfig, loadReadOnly, packageVersion } from './config.js';
 import {
   createDocmostClient,
   MAX_LIST_ITEMS,
@@ -197,14 +197,27 @@ const exportAnnotations = {
   openWorldHint: true,
 };
 
+const exportTools = new Set(['export_page', 'export_space']);
+
 const createServer = (): McpServer => {
   const server = new McpServer(
     { name: 'docmost', version: packageVersion },
     {
-      instructions:
-        'Docmost wiki access. Every page argument accepts a page id, slug id or page URL. Read a page with get_page before changing it. For small changes use edit_page with text copied exactly from get_page output. To rewrite, add to or remove the part of a page under one heading, use edit_section. For whole-body rewrites use update_page with operation replace and pass the updatedAt from your read as expectedUpdatedAt. To undo changes, find the revision with list_page_history and restore it with restore_page_revision. Markdown bodies must not repeat the page title as a leading # heading. To comment on a sentence, pass add_comment a quote copied from get_page.',
+      instructions: readOnly
+        ? 'Read-only Docmost wiki access: the tools that change Docmost are turned off. Every page argument accepts a page id, slug id or page URL.'
+        : 'Docmost wiki access. Every page argument accepts a page id, slug id or page URL. Read a page with get_page before changing it. For small changes use edit_page with text copied exactly from get_page output. To rewrite, add to or remove the part of a page under one heading, use edit_section. For whole-body rewrites use update_page with operation replace and pass the updatedAt from your read as expectedUpdatedAt. To undo changes, find the revision with list_page_history and restore it with restore_page_revision. Markdown bodies must not repeat the page title as a leading # heading. To comment on a sentence, pass add_comment a quote copied from get_page.',
     },
   );
+  if (readOnly) {
+    const register = server.registerTool.bind(server);
+    server.registerTool = (name, config, callback) => {
+      const tool = register(name, config, callback);
+      if (config.annotations?.readOnlyHint !== true && !exportTools.has(name)) {
+        tool.remove();
+      }
+      return tool;
+    };
+  }
 
   server.registerTool(
     'list_spaces',
@@ -1197,6 +1210,7 @@ const createServer = (): McpServer => {
   return server;
 };
 
+const readOnly = loadReadOnly();
 const httpConfig = loadHttpConfig(process.argv.slice(2));
 if (httpConfig) {
   await startHttpServer(createServer, httpConfig);
