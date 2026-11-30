@@ -520,3 +520,15 @@ test('a Docmost without the backlink and label endpoints gets a needs-0.90 error
   assert.equal(page.isError, false, page.text);
   assert.equal('labels' in readPageResult(page.text).header, false);
 });
+
+test('get_page still returns the page when the label lookup fails, saying why labels are missing', async (t) => {
+  const { docmost, server } = await startHarness(t, [makePage({ id: 'p1', markdown: 'hello', labels: ['ops'] })]);
+  docmost.failEndpoint('/pages/labels', 500, 'Internal server error');
+
+  const page = await server.call('get_page', { pageId: 'p1' });
+  assert.equal(page.isError, false, page.text);
+  assert.equal(readPageResult(page.text).body, 'hello');
+  const outline = resultOf(await server.call('get_page', { pageId: 'p1', outline: true }));
+  assert.equal(outline.labels, undefined);
+  assert.equal(outline.labelsError, 'Docmost /pages/labels failed (500): Internal server error');
+});

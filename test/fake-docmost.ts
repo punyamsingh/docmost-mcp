@@ -317,8 +317,10 @@ export const startFakeDocmost = async (
   const comments = (options.comments ?? []).map((comment) => structuredClone(comment));
   const members = [{ ...ACCOUNT, email: EMAIL, role: 'owner' }, ...(options.members ?? [])];
   const missingEndpoints = new Set<string>();
+  const failingEndpoints = new Map<string, { status: number; message: string }>();
   let commentMarks: 'apply' | 'drop' = 'apply';
   let spaceAdmin = false;
+  const createdSpaceIds = new Set<string>();
   let spaceViewer = false;
   let resolveMode: 'updatesHighlight' | 'leavesHighlight' | 'unlicensed' = 'updatesHighlight';
   const requests: FakeRequest[] = [];
@@ -694,11 +696,12 @@ export const startFakeDocmost = async (
       send(response, 404, { message: 'Space not found' });
       return;
     }
-    if (endpoint === '/spaces/update' && !spaceAdmin) {
+    if (endpoint === '/spaces/update' && !spaceAdmin && !createdSpaceIds.has(space?.id ?? '')) {
       send(response, 403, { message: 'Forbidden' });
       return;
     }
-    if (typeof body.slug === 'string' && spaces.some((other) => other !== space && other.slug === body.slug)) {
+    const slug = typeof body.slug === 'string' ? body.slug.toLowerCase() : undefined;
+    if (slug !== undefined && spaces.some((other) => other.slug.toLowerCase() === slug)) {
       send(response, 400, { message: 'Space slug exists. Please use a unique space slug' });
       return;
     }
@@ -720,6 +723,7 @@ export const startFakeDocmost = async (
       ...fields,
     };
     spaces.push(created);
+    createdSpaceIds.add(created.id);
     send(response, 200, { data: { ...created, workspaceId: WORKSPACE.id, creatorId: ACCOUNT.id } });
   };
 
@@ -892,6 +896,15 @@ export const startFakeDocmost = async (
         .sort((first, second) => byNewest(first.updatedAt, second.updatedAt))
         .map((page) => ({ ...linkedPageView(page), labels: (page.labels ?? []).map(labelView) }));
       send(response, 200, { data: cursorPage(labelled, body) });
+      return;
+    }
+    if (endpoint === '/spaces/info') {
+      const space = spaces.find((candidate) => candidate.id === body.spaceId);
+      send(
+        response,
+        space === undefined ? 404 : 200,
+        space === undefined ? { message: 'Space not found' } : { data: space },
+      );
       return;
     }
     if (endpoint === '/spaces/create' || endpoint === '/spaces/update') {
@@ -1372,6 +1385,11 @@ export const startFakeDocmost = async (
       send(response, 404, { message: `Cannot POST /api${endpoint}`, error: 'Not Found', statusCode: 404 });
       return;
     }
+    const failure = failingEndpoints.get(endpoint);
+    if (failure !== undefined) {
+      send(response, failure.status, { message: failure.message });
+      return;
+    }
     handle(endpoint, body, token, response);
   };
 
@@ -1429,6 +1447,9 @@ export const startFakeDocmost = async (
     },
     removeEndpoints: (...endpoints: string[]) => {
       endpoints.forEach((endpoint) => missingEndpoints.add(endpoint));
+    },
+    failEndpoint: (endpoint: string, status: number, message: string) => {
+      failingEndpoints.set(endpoint, { status, message });
     },
     setImportMode: (mode: ImportMode) => {
       importMode = mode;

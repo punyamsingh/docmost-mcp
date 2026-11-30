@@ -2100,12 +2100,18 @@ export const createDocmostClient = (config: DocmostConfig) => {
   const createSpace = (input: CreateSpaceInput): Promise<DocmostSpace> =>
     post('/spaces/create', { name: input.name, slug: input.slug, description: input.description }, spaceSchema);
 
-  const updateSpace = (input: UpdateSpaceInput): Promise<DocmostSpace> =>
-    post(
+  const updateSpace = async (input: UpdateSpaceInput): Promise<DocmostSpace> => {
+    const current = await post('/spaces/info', { spaceId: input.spaceId }, spaceSchema);
+    const slug = input.slug === current.slug ? undefined : input.slug;
+    if (input.name === undefined && slug === undefined && input.description === undefined) {
+      return current;
+    }
+    return post(
       '/spaces/update',
-      { spaceId: input.spaceId, name: input.name, slug: input.slug, description: input.description },
+      { spaceId: input.spaceId, name: input.name, slug, description: input.description },
       spaceSchema,
     );
+  };
 
   const refuseExistingFile = (filePath: string) =>
     new DocmostError(

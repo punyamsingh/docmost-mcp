@@ -105,7 +105,7 @@ test('search_pages returns spaceId and updatedAt, and pages through results by o
   );
 });
 
-test('creates a space, then renames it and changes its slug and description as a space admin', async (t) => {
+test('creates a space, then renames it and changes its slug and description as its creator', async (t) => {
   const { docmost, server } = await startHarness(t, []);
 
   const created = await server.call('create_space', { name: 'Engineering', slug: 'eng' });
@@ -117,10 +117,22 @@ test('creates a space, then renames it and changes its slug and description as a
   assert.equal(taken.isError, true);
   assert.match(taken.text, /failed \(400\): Space slug exists/);
 
-  const refused = await server.call('update_space', { spaceId: 'space-2', name: 'Platform' });
+  const refused = await server.call('update_space', { spaceId: SPACE_ID, name: 'Everyone' });
   assert.equal(refused.text, 'Docmost /spaces/update failed (403): Forbidden');
 
-  docmost.makeSpaceAdmin();
+  const renamed = await server.call('update_space', { spaceId: 'space-2', name: 'Engineering team', slug: 'eng' });
+  assert.equal(renamed.isError, false, renamed.text);
+  assert.equal(JSON.parse(renamed.text).name, 'Engineering team');
+  const unchanged = await server.call('update_space', { spaceId: 'space-2', slug: 'eng' });
+  assert.equal(unchanged.isError, false, unchanged.text);
+  assert.deepEqual(
+    docmost.requests.filter((entry) => entry.endpoint === '/spaces/update').map((entry) => entry.body),
+    [
+      { spaceId: SPACE_ID, name: 'Everyone' },
+      { spaceId: 'space-2', name: 'Engineering team' },
+    ],
+  );
+
   const updated = await server.call('update_space', {
     spaceId: 'space-2',
     name: 'Platform',

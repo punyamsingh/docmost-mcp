@@ -383,10 +383,13 @@ const createServer = (): McpServer => {
           throw new Error('Pass outline or section, not both.');
         }
         const page = await client.getPage(pageId);
-        const labels = await client.listPageLabels(page.id);
+        const labels = await client.listPageLabels(page.id).then(
+          (names) => ({ labels: names }),
+          (error: unknown) => ({ labelsError: error instanceof Error ? error.message : String(error) }),
+        );
         const totalLines = splitLines(page.markdown).length;
         if (outline) {
-          return toJson({ ...summarizePage(client, page), labels, totalLines, outline: outlineOf(page.markdown) });
+          return toJson({ ...summarizePage(client, page), ...labels, totalLines, outline: outlineOf(page.markdown) });
         }
         const range = section === undefined ? undefined : findSection(outlineOf(page.markdown), section, totalLines);
         if (range !== undefined && offset !== undefined && (offset < range.line || offset > range.lastLine)) {
@@ -402,7 +405,7 @@ const createServer = (): McpServer => {
         );
         const header = toJson({
           ...summarizePage(client, page),
-          labels,
+          ...labels,
           ...(range === undefined
             ? {}
             : { section: { heading: range.heading, firstLine: range.line, lastLine: range.lastLine } }),
