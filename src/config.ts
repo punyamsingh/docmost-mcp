@@ -72,6 +72,18 @@ export const loadConfig = (): DocmostConfig => {
   };
 };
 
+export const loadReadOnly = (): boolean => {
+  loadEnvFile();
+  const value = (process.env.DOCMOST_READ_ONLY ?? '').trim().toLowerCase();
+  if (['', 'false', '0', 'no'].includes(value)) {
+    return false;
+  }
+  if (['true', '1', 'yes'].includes(value)) {
+    return true;
+  }
+  throw new Error(`Invalid DOCMOST_READ_ONLY ${process.env.DOCMOST_READ_ONLY}; pass true or false.`);
+};
+
 export type HttpConfig = {
   host: string;
   port: number;

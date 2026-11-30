@@ -205,6 +205,10 @@ Clients connect to `http://127.0.0.1:3000/mcp`, for example `claude mcp add --tr
 
 The server still logs in to Docmost with its own `DOCMOST_*` variables, so every client that reaches it acts as that one account. When `DOCMOST_MCP_TOKEN` is set, each request must send `Authorization: Bearer <token>`. The server refuses to bind to anything but a loopback address without a token, and serves plain HTTP, so put it behind a TLS proxy before exposing it to a network.
 
+### Read-only mode
+
+Set `DOCMOST_READ_ONLY=true` to offer only the tools that leave Docmost unchanged: reading, searching, listing and exporting. The tools that write are not listed at all, so the model never sees them.
+
 ## Limitations
 
 - No tools for permissions.

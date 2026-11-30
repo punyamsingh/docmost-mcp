@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { request } from 'node:http';
 import { test } from 'node:test';
+import { makePage } from './fake-docmost.ts';
 import { connectHttpClient, runHttpServer, startHarness } from './helpers.ts';
 
 const statusWithHost = (url: string, host: string, token: string) =>
@@ -73,6 +74,43 @@ test('lists the 37 tools with their annotations and sends the instructions', asy
   const packageJson = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
   assert.equal(server.client.getServerVersion()?.version, packageJson.version);
   assert.equal(docmost.requests.length, 0);
+});
+
+test('read-only mode lists only the tools that leave Docmost unchanged, and rejects a bad value', async (t) => {
+  const { docmost, server } = await startHarness(t, [makePage({ id: 'p1' })], { env: { DOCMOST_READ_ONLY: 'Yes' } });
+  const { tools } = await server.client.listTools();
+  assert.deepEqual(
+    tools.map((tool) => tool.name),
+    [
+      'list_spaces',
+      'list_pages',
+      'search_pages',
+      'get_page',
+      'list_page_history',
+      'get_page_revision',
+      'list_recent_pages',
+      'get_page_breadcrumbs',
+      'get_current_user',
+      'list_workspace_members',
+      'list_backlinks',
+      'find_pages_by_label',
+      'list_trash',
+      'list_comments',
+      'list_attachments',
+      'export_page',
+      'export_space',
+    ],
+  );
+  assert.match(server.client.getInstructions() ?? '', /^Read-only Docmost wiki access/);
+  const refused = await server.call('delete_page', { pageId: 'p1' });
+  assert.equal(refused.isError, true);
+  assert.match(refused.text, /delete_page not found/);
+  assert.equal(docmost.requests.length, 0);
+
+  const { exited } = runHttpServer(t, docmost.url, [], { DOCMOST_READ_ONLY: 'maybe' });
+  const { code, stderr } = await exited;
+  assert.notEqual(code, 0);
+  assert.match(stderr, /Invalid DOCMOST_READ_ONLY maybe; pass true or false\./);
 });
 
 test('serves the same tools over Streamable HTTP with --http, behind the bearer token', async (t) => {
