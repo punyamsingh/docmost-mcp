@@ -168,7 +168,7 @@ After the first login the session token is cached in `~/.cache/docmost-mcp/` (or
 
 ### Accounts with MFA
 
-The server can't complete a second factor, so an account with MFA signs in with a browser session instead. Sign in to Docmost in a browser, copy the value of its `authToken` cookie (in the browser's developer tools, under the site's cookies), and set `DOCMOST_AUTH_TOKEN` to it in place of `DOCMOST_EMAIL` and `DOCMOST_PASSWORD`. Treat the token like a password. It stops working when the session expires or you sign out, and the server then asks for a fresh one rather than logging in again.
+The server can't complete a second factor, so an account with MFA signs in with a browser session instead. Sign in to Docmost in a browser, copy the value of its `authToken` cookie (in the browser's developer tools, under the site's cookies), and set `DOCMOST_AUTH_TOKEN` to it in place of `DOCMOST_EMAIL` and `DOCMOST_PASSWORD`; when an email and password are set too, they are used and the token is ignored. Treat the token like a password. It stops working when the session expires or you sign out, and the server then asks for a fresh one rather than logging in again.
 
 ### From a clone
 

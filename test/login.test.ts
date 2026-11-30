@@ -62,9 +62,9 @@ test('DOCMOST_AUTH_TOKEN signs in without a login, and an expired one says to co
   assert.equal(docmost.loginCount(), 0);
 });
 
-test('a token alongside an email and password, or neither, is refused with what to set', async (t) => {
+test('an email and password win over a stray token, and neither is refused with what to set', async (t) => {
   const docmost = await startFakeDocmost([]);
-  const both = await startServer(docmost.url, { env: { DOCMOST_AUTH_TOKEN: 'token' } });
+  const both = await startServer(docmost.url, { env: { DOCMOST_AUTH_TOKEN: 'not-a-valid-token' } });
   const neither = await startServer(docmost.url, { env: { DOCMOST_EMAIL: '', DOCMOST_PASSWORD: '' } });
   t.after(async () => {
     await both.close();
@@ -72,10 +72,9 @@ test('a token alongside an email and password, or neither, is refused with what 
     await docmost.close();
   });
 
-  assert.equal(
-    (await both.call('list_spaces')).text,
-    'Set DOCMOST_AUTH_TOKEN or DOCMOST_EMAIL and DOCMOST_PASSWORD, not both.',
-  );
+  const spaces = await both.call('list_spaces');
+  assert.equal(spaces.isError, false, spaces.text);
+  assert.equal(docmost.loginCount(), 1);
   assert.match(
     (await neither.call('list_spaces')).text,
     /^Missing DOCMOST_EMAIL, DOCMOST_PASSWORD\. .* For an account with MFA, set DOCMOST_AUTH_TOKEN instead of the email and password\.$/,
