@@ -7,6 +7,7 @@ import { loadConfig, loadHttpConfig, packageVersion } from './config.js';
 import {
   createDocmostClient,
   MAX_LIST_ITEMS,
+  normalizeHeading,
   type DocmostClient,
   type DocmostLinkedPage,
   type DocmostPage,
@@ -114,13 +115,6 @@ const outlineOf = (markdown: string): Heading[] => {
   return headings;
 };
 
-const normalizeHeading = (heading: string) =>
-  heading
-    .trim()
-    .replace(/^#+\s*/, '')
-    .replace(/\s+/g, ' ')
-    .toLowerCase();
-
 const findSection = (outline: Heading[], section: string, totalLines: number) => {
   const matches = outline.filter((heading) => normalizeHeading(heading.heading) === normalizeHeading(section));
   const [match] = matches;
@@ -208,7 +202,7 @@ const createServer = (): McpServer => {
     { name: 'docmost', version: packageVersion },
     {
       instructions:
-        'Docmost wiki access. Every page argument accepts a page id, slug id or page URL. Read a page with get_page before changing it. For small changes use edit_page with text copied exactly from get_page output. For whole-body rewrites use update_page with operation replace and pass the updatedAt from your read as expectedUpdatedAt. To undo changes, find the revision with list_page_history and restore it with restore_page_revision. Markdown bodies must not repeat the page title as a leading # heading. To comment on a sentence, pass add_comment a quote copied from get_page.',
+        'Docmost wiki access. Every page argument accepts a page id, slug id or page URL. Read a page with get_page before changing it. For small changes use edit_page with text copied exactly from get_page output. To rewrite, add to or remove the part of a page under one heading, use edit_section. For whole-body rewrites use update_page with operation replace and pass the updatedAt from your read as expectedUpdatedAt. To undo changes, find the revision with list_page_history and restore it with restore_page_revision. Markdown bodies must not repeat the page title as a leading # heading. To comment on a sentence, pass add_comment a quote copied from get_page.',
     },
   );
 
@@ -786,6 +780,53 @@ const createServer = (): McpServer => {
           oldText,
           newText,
           replaceAll: replaceAll ?? false,
+        });
+        return toJson({ ...summarizePage(client, page), ...result });
+      }),
+  );
+
+  server.registerTool(
+    'edit_section',
+    {
+      title: 'Edit a Docmost page section',
+      description:
+        'Replaces, appends to, prepends to or deletes the part of a page under one heading, down to the next heading of the same or a higher level, merging with anyone editing and leaving the rest of the page untouched.',
+      inputSchema: {
+        pageId: pageReferenceSchema,
+        heading: z.string().min(1).describe("The section's heading text, ignoring case and any leading #."),
+        operation: z
+          .enum(['replace', 'append', 'prepend', 'delete'])
+          .describe(
+            'replace swaps the content under the heading, append adds after it, prepend adds right under the heading, and delete removes the heading with its content.',
+          ),
+        markdown: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            'New content in Markdown, needed for every operation but delete: headings, paragraphs, lists, task lists, code blocks, quotes and rules, with bold, italic, strikethrough, code and links.',
+          ),
+        expectedUpdatedAt: z
+          .string()
+          .optional()
+          .describe('updatedAt from your last get_page; the edit is refused if the page changed since.'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+    },
+    ({ pageId, heading, operation, markdown, expectedUpdatedAt }) =>
+      runTool(async (client) => {
+        if (operation === 'delete' && markdown !== undefined) {
+          throw new Error('delete takes no markdown. Nothing changed.');
+        }
+        if (operation !== 'delete' && markdown === undefined) {
+          throw new Error(`${operation} needs markdown. Nothing changed.`);
+        }
+        const { page, ...result } = await client.editSection({
+          pageId,
+          heading,
+          operation,
+          markdown,
+          expectedUpdatedAt,
         });
         return toJson({ ...summarizePage(client, page), ...result });
       }),

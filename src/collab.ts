@@ -11,6 +11,8 @@ export type YjsSelection = { anchor: unknown; head: unknown };
 export type LiveDocument = {
   document: EditorNode;
   replace: (block: EditorNode, start: number, end: number, newText: string) => void;
+  insertBlocks: (after: EditorNode | undefined, nodes: EditorNode[]) => void;
+  deleteBlocks: (nodes: EditorNode[]) => void;
   selection: (block: EditorNode, start: number, end: number) => YjsSelection;
   waitFor: (test: (document: EditorNode) => boolean, timeoutMs: number) => Promise<boolean>;
   updateMarks: (
@@ -104,6 +106,34 @@ const allTexts = (parent: Y.XmlFragment | Y.XmlElement): Y.XmlText[] =>
 const positionOf = (text: Y.XmlText, index: number) => {
   const position = Y.createRelativePositionFromTypeIndex(text, index);
   return { type: position.type, tname: position.tname, item: position.item, assoc: position.assoc };
+};
+
+const fillElement = (element: Y.XmlElement, nodes: EditorNode[]) => {
+  let run: Y.XmlText | undefined;
+  for (const node of nodes) {
+    if (node.type === 'text') {
+      if (run === undefined) {
+        run = new Y.XmlText();
+        element.insert(element.length, [run]);
+      }
+      const attributes = Object.fromEntries((node.marks ?? []).map((mark) => [mark.type, mark.attrs ?? {}]));
+      run.insert(run.length, node.text ?? '', attributes);
+      continue;
+    }
+    run = undefined;
+    const child = new Y.XmlElement(node.type);
+    element.insert(element.length, [child]);
+    setAttributes(child, node.attrs ?? {});
+    fillElement(child, node.content ?? []);
+  }
+};
+
+const setAttributes = (element: Y.XmlElement, attrs: Record<string, unknown>) => {
+  for (const [name, value] of Object.entries(attrs)) {
+    if (value !== undefined) {
+      Reflect.apply(element.setAttribute.bind(element), undefined, [name, value]);
+    }
+  }
 };
 
 const readDocument = (fragment: Y.XmlFragment, blocks: Map<EditorNode, Y.XmlElement>): EditorNode => ({
@@ -203,6 +233,31 @@ const createLiveDocument = (
     }
   };
 
+  const indexOf = (block: EditorNode) => {
+    const index = fragment.toArray().indexOf(elementOf(block));
+    if (index === -1) {
+      throw new LiveUnconfirmedError('The section changed in the live document while editing; re-read the page.');
+    }
+    return index;
+  };
+
+  const insertBlocks = (after: EditorNode | undefined, nodes: EditorNode[]) => {
+    let index = after === undefined ? 0 : indexOf(after) + 1;
+    for (const node of nodes) {
+      const element = new Y.XmlElement(node.type);
+      fragment.insert(index, [element]);
+      setAttributes(element, node.attrs ?? {});
+      fillElement(element, node.content ?? []);
+      index += 1;
+    }
+  };
+
+  const deleteBlocks = (nodes: EditorNode[]) => {
+    for (const index of nodes.map(indexOf).sort((first, second) => second - first)) {
+      fragment.delete(index, 1);
+    }
+  };
+
   const confirm = (timeoutMs: number) =>
     new Promise<void>((resolve, reject) => {
       if (provider.unsyncedChanges === 0) {
@@ -230,6 +285,8 @@ const createLiveDocument = (
   return {
     document,
     replace,
+    insertBlocks,
+    deleteBlocks,
     selection,
     waitFor,
     updateMarks,
