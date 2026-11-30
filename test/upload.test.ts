@@ -114,3 +114,70 @@ test('reports Docmost refusing the upload', async (t) => {
   assert.equal(result.isError, true);
   assert.equal(result.text, 'Docmost /files/upload failed (404): Page not found');
 });
+
+test('lists the files on a page newest first, then deletes one as a space admin', async (t) => {
+  const { docmost, server } = await startHarness(t, [makePage({ id: 'p1' }), makePage({ id: 'p2' })]);
+  for (const [pageId, name] of [
+    ['p1', 'diagram.png'],
+    ['p2', 'other.txt'],
+    ['p1', 'report.pdf'],
+  ] as const) {
+    const upload = await server.call('upload_attachment', { pageId, filePath: await writeTempFile(name, 'data') });
+    assert.equal(upload.isError, false, upload.text);
+  }
+
+  const listed = await server.call('list_attachments', { pageId: `${docmost.url}/p/Sp1` });
+  assert.equal(listed.isError, false, listed.text);
+  assert.deepEqual(JSON.parse(listed.text), {
+    attachments: [
+      {
+        id: 'attachment-3',
+        fileName: 'report.pdf',
+        mimeType: 'application/pdf',
+        size: 4,
+        createdAt: '2026-11-25T10:00:03.000Z',
+        creator: 'Test Account',
+        url: `${docmost.url}/api/files/attachment-3/report.pdf`,
+      },
+      {
+        id: 'attachment-1',
+        fileName: 'diagram.png',
+        mimeType: 'image/png',
+        size: 4,
+        createdAt: '2026-11-25T10:00:01.000Z',
+        creator: 'Test Account',
+        url: `${docmost.url}/api/files/attachment-1/diagram.png`,
+      },
+    ],
+    nextCursor: null,
+  });
+
+  const refused = await server.call('delete_attachment', { attachmentId: 'attachment-1' });
+  assert.equal(refused.isError, true);
+  assert.equal(refused.text, 'Docmost /attachments/delete failed (403): Only space admins can delete files');
+
+  docmost.makeSpaceAdmin();
+  const deleted = await server.call('delete_attachment', { attachmentId: 'attachment-1' });
+  assert.equal(deleted.isError, false, deleted.text);
+  assert.deepEqual(JSON.parse(deleted.text), { id: 'attachment-1', deleted: true });
+  const remaining = JSON.parse((await server.call('list_attachments', { pageId: 'p1' })).text);
+  assert.deepEqual(
+    remaining.attachments.map((attachment: { id: string }) => attachment.id),
+    ['attachment-3'],
+  );
+
+  const again = await server.call('delete_attachment', { attachmentId: 'attachment-1' });
+  assert.equal(again.text, 'Docmost /attachments/delete failed (404): File not found');
+});
+
+test('a Docmost without the attachment endpoints gets a needs-version error', async (t) => {
+  const { docmost, server } = await startHarness(t, [makePage({ id: 'p1' })]);
+  docmost.removeEndpoints('/pages/attachments', '/attachments/delete');
+
+  const listed = await server.call('list_attachments', { pageId: 'p1' });
+  assert.equal(listed.isError, true);
+  assert.match(listed.text, /^This needs Docmost 0\.96 or newer /);
+  const deleted = await server.call('delete_attachment', { attachmentId: 'attachment-1' });
+  assert.equal(deleted.isError, true);
+  assert.match(deleted.text, /^This needs Docmost 0\.97 or newer /);
+});

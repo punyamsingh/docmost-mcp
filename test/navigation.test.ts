@@ -13,7 +13,7 @@ import {
   type FakePage,
   WORKSPACE,
 } from './fake-docmost.ts';
-import { closedPortUrl, openTestEditor, startHarness } from './helpers.ts';
+import { closedPortUrl, openTestEditor, readPageResult, startHarness } from './helpers.ts';
 
 const resultOf = (result: { isError: boolean; text: string }) => {
   assert.equal(result.isError, false, result.text);
@@ -380,7 +380,7 @@ test('lists the pages linking to a page, then the pages it links to', async (t) 
   ]);
 
   const incoming = resultOf(
-    await server.call('get_backlinks', { pageId: `${docmost.url}/p/Shub`, direction: 'incoming' }),
+    await server.call('list_backlinks', { pageId: `${docmost.url}/p/Shub`, direction: 'incoming' }),
   );
   assert.deepEqual(incoming, {
     pages: [
@@ -406,7 +406,7 @@ test('lists the pages linking to a page, then the pages it links to', async (t) 
     nextCursor: null,
   });
 
-  const outgoing = resultOf(await server.call('get_backlinks', { pageId: 'hub', direction: 'outgoing' }));
+  const outgoing = resultOf(await server.call('list_backlinks', { pageId: 'hub', direction: 'outgoing' }));
   assert.deepEqual(
     outgoing.pages.map((page: { id: string }) => page.id),
     ['spoke'],
@@ -425,9 +425,14 @@ test('adds labels normalised as Docmost does, then removes one by name, returnin
 
   const added = resultOf(await server.call('update_page_labels', { pageId: 'p1', add: ['Runbook', ' on call '] }));
   assert.deepEqual(added, { labels: ['ops', 'runbook', 'on-call'] });
-  assert.deepEqual(resultOf(await server.call('list_page_labels', { pageId: 'p1' })), {
-    labels: ['ops', 'runbook', 'on-call'],
-  });
+  const read = readPageResult((await server.call('get_page', { pageId: 'Sp1' })).text);
+  assert.deepEqual(read.header.labels, ['ops', 'runbook', 'on-call']);
+  const outline = resultOf(await server.call('get_page', { pageId: 'p1', outline: true }));
+  assert.deepEqual(outline.labels, ['ops', 'runbook', 'on-call']);
+  assert.deepEqual(
+    docmost.requests.filter((entry) => entry.endpoint === '/pages/labels').map((entry) => entry.body.pageId),
+    ['p1', 'p1', 'p1', 'p1'],
+  );
 
   const removed = resultOf(await server.call('update_page_labels', { pageId: 'p1', remove: ['RUNBOOK'] }));
   assert.deepEqual(removed, { labels: ['ops', 'on-call'] });
@@ -496,15 +501,14 @@ test('a label name Docmost would reject is refused before anything changes', asy
   );
 });
 
-test('a Docmost without the backlink and label endpoints gets a needs-0.90 error, not page-not-found', async (t) => {
+test('a Docmost without the backlink and label endpoints gets a needs-0.90 error, and get_page leaves labels out', async (t) => {
   const { docmost, server } = await startHarness(t, [makePage({ id: 'p1' })]);
-  const missingPage = await server.call('get_backlinks', { pageId: 'nope', direction: 'incoming' });
+  const missingPage = await server.call('list_backlinks', { pageId: 'nope', direction: 'incoming' });
   assert.match(missingPage.text, /failed \(404\): Page not found/);
   docmost.removeEndpoints('/pages/backlinks', '/pages/labels', '/labels/pages');
 
   for (const [name, args] of [
-    ['get_backlinks', { pageId: 'p1', direction: 'incoming' }],
-    ['list_page_labels', { pageId: 'p1' }],
+    ['list_backlinks', { pageId: 'p1', direction: 'incoming' }],
     ['update_page_labels', { pageId: 'p1', add: ['runbook'] }],
     ['find_pages_by_label', { label: 'runbook' }],
   ] as const) {
@@ -512,4 +516,19 @@ test('a Docmost without the backlink and label endpoints gets a needs-0.90 error
     assert.equal(result.isError, true, name);
     assert.match(result.text, /^This needs Docmost 0\.90 or newer \(Docmost \/\S+ failed \(404\): Cannot POST /, name);
   }
+  const page = await server.call('get_page', { pageId: 'p1' });
+  assert.equal(page.isError, false, page.text);
+  assert.equal('labels' in readPageResult(page.text).header, false);
+});
+
+test('get_page still returns the page when the label lookup fails, saying why labels are missing', async (t) => {
+  const { docmost, server } = await startHarness(t, [makePage({ id: 'p1', markdown: 'hello', labels: ['ops'] })]);
+  docmost.failEndpoint('/pages/labels', 500, 'Internal server error');
+
+  const page = await server.call('get_page', { pageId: 'p1' });
+  assert.equal(page.isError, false, page.text);
+  assert.equal(readPageResult(page.text).body, 'hello');
+  const outline = resultOf(await server.call('get_page', { pageId: 'p1', outline: true }));
+  assert.equal(outline.labels, undefined);
+  assert.equal(outline.labelsError, 'Docmost /pages/labels failed (500): Internal server error');
 });

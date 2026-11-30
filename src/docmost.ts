@@ -205,6 +205,12 @@ const suggestSchema = z.looseObject({ users: z.array(memberSchema).optional() })
 
 const attachmentSchema = z.object({ id: z.string(), fileName: z.string(), mimeType: z.string().nullish() });
 
+const pageAttachmentSchema = attachmentSchema.extend({
+  fileSize: z.union([z.string(), z.number()]).nullish(),
+  createdAt: z.string().nullish(),
+  creator: memberSchema.nullish(),
+});
+
 const uploadResponseSchema = z.union([
   attachmentSchema,
   z.object({ data: attachmentSchema }).transform(({ data }) => data),
@@ -1011,10 +1017,23 @@ export type ExportSpaceInput = {
   overwrite?: boolean;
 };
 
-export type ImportPagesInput = {
+export type ImportFilesInput = {
   path: string;
   spaceId?: string;
   parentPageId?: string;
+};
+
+export type CreateSpaceInput = {
+  name: string;
+  slug: string;
+  description?: string;
+};
+
+export type UpdateSpaceInput = {
+  spaceId: string;
+  name?: string;
+  slug?: string;
+  description?: string;
 };
 
 export class DocmostError extends Error {
@@ -1298,6 +1317,9 @@ export const createDocmostClient = (config: DocmostConfig) => {
 
   const pageUrl = (slugId: string): string => `${config.baseUrl}/p/${slugId}`;
 
+  const fileUrlPath = (attachmentId: string, fileName: string): string =>
+    `/api/files/${attachmentId}/${encodeURIComponent(fileName)}`;
+
   const listSpaces = (): Promise<{ items: DocmostSpace[]; complete: boolean }> =>
     collectPages('/spaces', {}, spaceSchema);
 
@@ -1341,7 +1363,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
   const listWorkspaceMembers = (query: string | undefined, limit: number, cursor?: string) =>
     fetchCursorPage('/workspace/members', { query }, workspaceMemberSchema, limit, cursor);
 
-  const getBacklinks = (pageReference: string, direction: 'incoming' | 'outgoing', limit: number, cursor?: string) =>
+  const listBacklinks = (pageReference: string, direction: 'incoming' | 'outgoing', limit: number, cursor?: string) =>
     requireVersion(
       '0.90',
       fetchCursorPage(
@@ -1356,8 +1378,16 @@ export const createDocmostClient = (config: DocmostConfig) => {
   const pageLabels = (pageId: string) =>
     requireVersion('0.90', collectAllPages('/pages/labels', { pageId }, labelSchema));
 
-  const listPageLabels = async (pageReference: string): Promise<string[]> =>
-    (await pageLabels(normalizePageReference(pageReference))).map((label) => label.name);
+  const listPageLabels = async (pageId: string): Promise<string[] | undefined> => {
+    try {
+      return (await collectAllPages('/pages/labels', { pageId }, labelSchema)).map((label) => label.name);
+    } catch (error) {
+      if (error instanceof MissingEndpointError) {
+        return undefined;
+      }
+      throw error;
+    }
+  };
 
   const updatePageLabels = async (input: UpdatePageLabelsInput): Promise<string[]> => {
     const pageId = normalizePageReference(input.pageId);
@@ -2023,7 +2053,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
     }
     const attachment = parsed.data;
     const mimeType = attachment.mimeType ?? contentType;
-    const path = `/api/files/${attachment.id}/${encodeURIComponent(attachment.fileName)}`;
+    const path = fileUrlPath(attachment.id, attachment.fileName);
     const isImage = mimeType.startsWith('image/');
     const defaultLabel = isImage ? basename(attachment.fileName, extname(attachment.fileName)) : attachment.fileName;
     const label = escapeLinkText(input.altText ?? defaultLabel);
@@ -2035,6 +2065,52 @@ export const createDocmostClient = (config: DocmostConfig) => {
       url: `${config.baseUrl}${path}`,
       markdown: isImage ? `![${label}](${path})` : `[${label}](${path})`,
     };
+  };
+
+  const listAttachments = async (pageReference: string, limit: number, cursor?: string) => {
+    const { items, nextCursor } = await requireVersion(
+      '0.96',
+      fetchCursorPage(
+        '/pages/attachments',
+        { pageId: normalizePageReference(pageReference) },
+        pageAttachmentSchema,
+        limit,
+        cursor,
+      ),
+    );
+    return {
+      attachments: items.map((attachment) => ({
+        id: attachment.id,
+        fileName: attachment.fileName,
+        mimeType: attachment.mimeType ?? null,
+        size: attachment.fileSize === null || attachment.fileSize === undefined ? null : Number(attachment.fileSize),
+        createdAt: attachment.createdAt ?? null,
+        creator: attachment.creator?.name ?? null,
+        url: `${config.baseUrl}${fileUrlPath(attachment.id, attachment.fileName)}`,
+      })),
+      nextCursor,
+    };
+  };
+
+  const deleteAttachment = async (attachmentId: string) => {
+    await requireVersion('0.97', post('/attachments/delete', { attachmentId: attachmentId.trim() }, z.unknown()));
+    return { id: attachmentId.trim(), deleted: true };
+  };
+
+  const createSpace = (input: CreateSpaceInput): Promise<DocmostSpace> =>
+    post('/spaces/create', { name: input.name, slug: input.slug, description: input.description }, spaceSchema);
+
+  const updateSpace = async (input: UpdateSpaceInput): Promise<DocmostSpace> => {
+    const current = await post('/spaces/info', { spaceId: input.spaceId }, spaceSchema);
+    const slug = input.slug?.toLowerCase() === current.slug.toLowerCase() ? undefined : input.slug;
+    if (input.name === undefined && slug === undefined && input.description === undefined) {
+      return current;
+    }
+    return post(
+      '/spaces/update',
+      { spaceId: input.spaceId, name: input.name, slug, description: input.description },
+      spaceSchema,
+    );
   };
 
   const refuseExistingFile = (filePath: string) =>
@@ -2125,7 +2201,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
     }
     if (!pathStats.isFile() || (extension !== '.zip' && !PAGE_IMPORT_TYPES.has(extension))) {
       throw new DocmostError(
-        `Refused: import_pages takes a .md, .html or .zip file or a folder, not ${fullPath}. Nothing was created.`,
+        `Refused: import_files takes a .md, .html or .zip file or a folder, not ${fullPath}. Nothing was created.`,
       );
     }
     if (extension !== '.zip' && pathStats.size > MAX_PAGE_IMPORT_BYTES) {
@@ -2161,7 +2237,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
     return { rootPages };
   };
 
-  const importPages = async (input: ImportPagesInput) => {
+  const importFiles = async (input: ImportFilesInput) => {
     const source = await readImportSource(localPath(input.path));
     const parentPage = input.parentPageId === undefined ? undefined : await getPage(input.parentPageId);
     if (parentPage && input.spaceId && input.spaceId !== parentPage.spaceId) {
@@ -2231,7 +2307,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
     getBreadcrumbs,
     getCurrentUser,
     listWorkspaceMembers,
-    getBacklinks,
+    listBacklinks,
     listPageLabels,
     updatePageLabels,
     findPagesByLabel,
@@ -2251,9 +2327,13 @@ export const createDocmostClient = (config: DocmostConfig) => {
     deleteComment,
     resolveComment,
     uploadAttachment,
+    listAttachments,
+    deleteAttachment,
+    createSpace,
+    updateSpace,
     exportPage,
     exportSpace,
-    importPages,
+    importFiles,
   };
 };
 

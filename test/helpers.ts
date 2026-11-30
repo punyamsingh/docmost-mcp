@@ -163,6 +163,7 @@ export const openTestEditor = async (t: TestContext, docmost: FakeDocmost, pageI
 const pageHeaderSchema = z.object({
   id: z.string(),
   updatedAt: z.string().nullable(),
+  labels: z.array(z.string()).optional(),
   totalLines: z.number(),
   nextOffset: z.number().nullable(),
 });
