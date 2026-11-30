@@ -48,6 +48,7 @@ Docmost's official MCP server and API keys are part of its paid Enterprise editi
 | `create_page` | Creates a page from Markdown, at a space root or under a parent page |
 | `update_page` | Replaces, appends to or prepends to a page body; can rename it or change its icon |
 | `edit_page` | Replaces an exact piece of text in a page, in place when it is plain text, leaving the rest of the page as it is |
+| `edit_section` | Replaces, appends to, prepends to or deletes the part of a page under one heading, leaving the rest of the page as it is |
 | `move_page` | Moves a page and its subpages under another page or to a space root, including into another space |
 | `delete_page` | Moves a page and its subpages to the space's trash; never deletes permanently |
 | `restore_page` | Restores a page and its subpages from the trash |
@@ -83,6 +84,12 @@ A whole-body rewrite can't be merged, so it is refused while someone with the pa
 ### Exports and imports
 
 Paths are on the machine running the server, which over HTTP is not the client's machine. An export given an existing folder saves under Docmost's file name, and refuses to replace a file unless `overwrite: true`. `import_files` uses Docmost's own importer, which turns relative links into page links and uploads the images they point to; a folder is zipped first, and each subfolder becomes a page holding its files' pages. A single file must be under 30 MB, and `.docx` and `.pdf` need Docmost Enterprise. The server waits up to 2 minutes for a `.zip` or folder import, or `DOCMOST_IMPORT_WAIT_SECONDS`, then returns the import's task id if it is still running. With `parentPageId` the new pages are moved under that page; if the move fails they stay at the space root and the result says `moved: false` and why.
+
+### Sections
+
+`edit_section` finds a heading by its text, ignoring case and any leading `#`, and works on everything below it down to the next heading of the same or a higher level, subsections included. `replace` keeps the heading and swaps what is under it, `prepend` adds content right under the heading, `append` adds it after the last subsection, and `delete` removes the heading too. A heading that appears twice is refused, as the section would be ambiguous.
+
+The change is made in the page's live document, like `edit_page`, so it merges with what people with the page open are typing, and diagrams, mentions and comments outside the section are kept. When the websocket can't be reached, the saved page's editor content is changed instead. The new content is Markdown with headings, paragraphs, bullet, numbered and task lists, code blocks, quotes, horizontal rules, bold, italic, strikethrough, inline code and links; tables, images, callouts and HTML are refused, so use `edit_page` or `update_page` for those. Comments whose highlighted text is replaced or deleted keep their thread but lose the highlight, and the result's `commentHighlightsRemoved` says how many.
 
 ### Comments
 

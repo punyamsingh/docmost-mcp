@@ -801,6 +801,383 @@ const blocksToMarkdown = (nodes: EditorNode[]): string =>
 
 export const editorToMarkdown = (document: EditorNode): string => blocksToMarkdown(document.content ?? []);
 
+const unsupportedMarkdown = (construct: string) =>
+  new Error(
+    `Refused: edit_section can't write ${construct}; use edit_page or update_page for that content. Nothing changed.`,
+  );
+
+const FENCE_LINE = /^ {0,3}(`{3,}|~{3,})[ \t]*([^`\s]*)[^`]*$/;
+const HEADING_LINE = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/;
+const RULE_LINE = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
+const QUOTE_LINE = /^ {0,3}> ?(.*)$/;
+const LIST_LINE = /^( *)([-*+]|\d{1,9}[.)])(?:[ \t]+(.*))?$/;
+const TASK_TEXT = /^\[([ xX])\](?:[ \t]+(.*))?$/;
+const TABLE_DIVIDER = /^ *\|? *:?-+:? *(\| *:?-+:? *)*\|? *$/;
+
+const leadingSpaces = (line: string): number => line.length - line.trimStart().length;
+
+const sameMarks = (first: EditorNode, second: EditorNode): boolean => isDeepStrictEqual(first.marks, second.marks);
+
+type EditorMark = NonNullable<EditorNode['marks']>[number];
+
+const pushText = (nodes: EditorNode[], text: string, marks: EditorMark[]) => {
+  if (text === '') {
+    return;
+  }
+  const node: EditorNode = { type: 'text', text, ...(marks.length > 0 ? { marks } : {}) };
+  const previous = nodes.at(-1);
+  if (previous?.type === 'text' && sameMarks(previous, node)) {
+    previous.text = `${previous.text ?? ''}${text}`;
+    return;
+  }
+  nodes.push(node);
+};
+
+const isWordCharacterAt = (text: string, index: number): boolean => /[\p{L}\p{N}]/u.test(text[index] ?? '');
+
+const closingDelimiter = (text: string, delimiter: string, from: number): number => {
+  for (let index = from; index < text.length; index += 1) {
+    if (text[index] === '\\') {
+      index += 1;
+      continue;
+    }
+    if (
+      text.startsWith(delimiter, index) &&
+      text[index + delimiter.length] !== delimiter[0] &&
+      text[index - 1] !== delimiter[0] &&
+      !/\s/.test(text[index - 1] ?? ' ') &&
+      (delimiter[0] !== '_' || !isWordCharacterAt(text, index + delimiter.length))
+    ) {
+      return index;
+    }
+  }
+  return -1;
+};
+
+const closingBracket = (text: string, from: number): number => {
+  let depth = 0;
+  for (let index = from; index < text.length; index += 1) {
+    if (text[index] === '\\') {
+      index += 1;
+    } else if (text[index] === '[') {
+      depth += 1;
+    } else if (text[index] === ']') {
+      if (depth === 0) {
+        return index;
+      }
+      depth -= 1;
+    }
+  }
+  return -1;
+};
+
+const EMPHASIS: [string, string][] = [
+  ['**', 'bold'],
+  ['__', 'bold'],
+  ['~~', 'strike'],
+  ['*', 'italic'],
+  ['_', 'italic'],
+];
+
+const parseInline = (text: string, marks: EditorMark[] = []): EditorNode[] => {
+  const nodes: EditorNode[] = [];
+  let buffer = '';
+  const flush = () => {
+    pushText(nodes, buffer, marks);
+    buffer = '';
+  };
+  let index = 0;
+  while (index < text.length) {
+    const character = text[index] ?? '';
+    const next = text[index + 1] ?? '';
+    if (character === '\\' && next === '\n') {
+      flush();
+      nodes.push({ type: 'hardBreak' });
+      index += 2;
+      continue;
+    }
+    if (character === '\\' && next !== '' && ASCII_PUNCTUATION.test(next)) {
+      buffer += next;
+      index += 2;
+      continue;
+    }
+    if (character === '\n') {
+      if (/ {2,}$/.test(buffer)) {
+        buffer = buffer.trimEnd();
+        flush();
+        nodes.push({ type: 'hardBreak' });
+      } else {
+        buffer = `${buffer.trimEnd()} `;
+      }
+      index += 1;
+      continue;
+    }
+    if (character === '`') {
+      const run = /^`+/.exec(text.slice(index))?.[0] ?? '`';
+      const close = text.indexOf(run, index + run.length);
+      if (close !== -1 && text[close + run.length] !== '`') {
+        flush();
+        const code = text.slice(index + run.length, close).replaceAll('\n', ' ');
+        pushText(nodes, /^ .* $/.test(code) && code.trim() !== '' ? code.slice(1, -1) : code, [{ type: 'code' }]);
+        index = close + run.length;
+        continue;
+      }
+      buffer += run;
+      index += run.length;
+      continue;
+    }
+    if (character === '!' && next === '[') {
+      throw unsupportedMarkdown('images');
+    }
+    if (character === '[') {
+      const labelEnd = closingBracket(text, index + 1);
+      const target = labelEnd === -1 ? null : /^\(([^()\s]+)\)/.exec(text.slice(labelEnd + 1));
+      if (target?.[1] !== undefined) {
+        flush();
+        nodes.push(
+          ...parseInline(text.slice(index + 1, labelEnd), [...marks, { type: 'link', attrs: { href: target[1] } }]),
+        );
+        index = labelEnd + 1 + target[0].length;
+        continue;
+      }
+    }
+    if (character === '<') {
+      const autolink = /^<(https?:\/\/[^\s<>]+|mailto:[^\s<>]+)>/.exec(text.slice(index));
+      if (autolink?.[1] !== undefined) {
+        flush();
+        pushText(nodes, autolink[1], [...marks, { type: 'link', attrs: { href: autolink[1] } }]);
+        index += autolink[0].length;
+        continue;
+      }
+    }
+    const emphasis = EMPHASIS.find(
+      ([delimiter]) =>
+        text.startsWith(delimiter, index) &&
+        !/\s/.test(text[index + delimiter.length] ?? ' ') &&
+        (delimiter[0] !== '_' || !isWordCharacterAt(text, index - 1)),
+    );
+    if (emphasis !== undefined) {
+      const [delimiter, markType] = emphasis;
+      const close = closingDelimiter(text, delimiter, index + delimiter.length);
+      if (close !== -1) {
+        flush();
+        nodes.push(...parseInline(text.slice(index + delimiter.length, close), [...marks, { type: markType }]));
+        index = close + delimiter.length;
+        continue;
+      }
+    }
+    buffer += character;
+    index += 1;
+  }
+  flush();
+  return nodes.reduce<EditorNode[]>((merged, node) => {
+    const previous = merged.at(-1);
+    if (node.type === 'text' && previous?.type === 'text' && sameMarks(previous, node)) {
+      previous.text = `${previous.text ?? ''}${node.text ?? ''}`;
+    } else {
+      merged.push(node);
+    }
+    return merged;
+  }, []);
+};
+
+const textBlock = (type: string, text: string, attrs?: Record<string, unknown>): EditorNode => {
+  const content = parseInline(text.trim());
+  return { type, ...(attrs ? { attrs } : {}), ...(content.length > 0 ? { content } : {}) };
+};
+
+const startsBlock = (line: string): boolean =>
+  FENCE_LINE.test(line) ||
+  HEADING_LINE.test(line) ||
+  RULE_LINE.test(line) ||
+  QUOTE_LINE.test(line) ||
+  LIST_LINE.test(line);
+
+const refuseUnsupportedLine = (line: string, nextLine: string | undefined) => {
+  const trimmed = line.trim();
+  if (trimmed.includes('|') && nextLine !== undefined && nextLine.includes('-') && TABLE_DIVIDER.test(nextLine)) {
+    throw unsupportedMarkdown('tables');
+  }
+  if (trimmed.startsWith(':::')) {
+    throw unsupportedMarkdown('callouts');
+  }
+  if (trimmed.startsWith('$$')) {
+    throw unsupportedMarkdown('math blocks');
+  }
+  if (/^<[a-zA-Z/!]/.test(trimmed)) {
+    throw unsupportedMarkdown('HTML');
+  }
+};
+
+const parseList = (lines: string[], start: number): [EditorNode, number] => {
+  const first = LIST_LINE.exec(lines[start] ?? '');
+  const indent = first?.[1]?.length ?? 0;
+  const ordered = /\d/.test(first?.[2] ?? '');
+  const isTaskList = !ordered && TASK_TEXT.test(first?.[3] ?? '');
+  const items: EditorNode[] = [];
+  let index = start;
+  while (index < lines.length) {
+    const match = LIST_LINE.exec(lines[index] ?? '');
+    if (match === null || (match[1]?.length ?? 0) !== indent || /\d/.test(match[2] ?? '') !== ordered) {
+      break;
+    }
+    const contentIndent = indent + (match[2]?.length ?? 1) + 1;
+    const itemLines = [match[3] ?? ''];
+    index += 1;
+    while (index < lines.length) {
+      const line = lines[index] ?? '';
+      if (line.trim() === '') {
+        const nextFilled = lines.slice(index).find((candidate) => candidate.trim() !== '');
+        if (nextFilled === undefined || leadingSpaces(nextFilled) <= indent) {
+          break;
+        }
+        itemLines.push('');
+        index += 1;
+        continue;
+      }
+      if (leadingSpaces(line) <= indent) {
+        break;
+      }
+      itemLines.push(line.slice(Math.min(leadingSpaces(line), contentIndent)));
+      index += 1;
+    }
+    const task = isTaskList ? TASK_TEXT.exec(itemLines[0] ?? '') : null;
+    if (task !== null) {
+      itemLines[0] = task[2] ?? '';
+    }
+    const body = parseBlocks(itemLines);
+    items.push({
+      type: isTaskList ? 'taskItem' : 'listItem',
+      ...(isTaskList ? { attrs: { checked: task?.[1] === 'x' || task?.[1] === 'X' } } : {}),
+      content: body[0]?.type === 'paragraph' ? body : [{ type: 'paragraph' }, ...body],
+    });
+  }
+  const startNumber = Number.parseInt(first?.[2] ?? '1', 10);
+  return [
+    {
+      type: ordered ? 'orderedList' : isTaskList ? 'taskList' : 'bulletList',
+      ...(ordered ? { attrs: { start: startNumber } } : {}),
+      content: items,
+    },
+    index,
+  ];
+};
+
+const parseBlocks = (lines: string[]): EditorNode[] => {
+  const blocks: EditorNode[] = [];
+  let index = 0;
+  while (index < lines.length) {
+    const line = lines[index] ?? '';
+    if (line.trim() === '') {
+      index += 1;
+      continue;
+    }
+    refuseUnsupportedLine(line, lines[index + 1]);
+    const fence = FENCE_LINE.exec(line);
+    if (fence?.[1] !== undefined) {
+      const marker = fence[1];
+      const codeLines: string[] = [];
+      index += 1;
+      while (index < lines.length) {
+        const closing = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(lines[index] ?? '')?.[1];
+        if (closing !== undefined && closing[0] === marker[0] && closing.length >= marker.length) {
+          index += 1;
+          break;
+        }
+        codeLines.push(lines[index] ?? '');
+        index += 1;
+      }
+      const code = codeLines.join('\n');
+      blocks.push({
+        type: 'codeBlock',
+        attrs: { language: fence[2] === '' ? null : (fence[2] ?? null) },
+        ...(code === '' ? {} : { content: [{ type: 'text', text: code }] }),
+      });
+      continue;
+    }
+    const heading = HEADING_LINE.exec(line);
+    if (heading?.[1] !== undefined) {
+      blocks.push(textBlock('heading', heading[2] ?? '', { level: heading[1].length }));
+      index += 1;
+      continue;
+    }
+    if (RULE_LINE.test(line)) {
+      blocks.push({ type: 'horizontalRule' });
+      index += 1;
+      continue;
+    }
+    if (QUOTE_LINE.test(line)) {
+      const quoted: string[] = [];
+      while (index < lines.length && QUOTE_LINE.test(lines[index] ?? '')) {
+        quoted.push(QUOTE_LINE.exec(lines[index] ?? '')?.[1] ?? '');
+        index += 1;
+      }
+      blocks.push({ type: 'blockquote', content: parseBlocks(quoted) });
+      continue;
+    }
+    if (LIST_LINE.test(line)) {
+      const [list, nextIndex] = parseList(lines, index);
+      blocks.push(list);
+      index = nextIndex;
+      continue;
+    }
+    const paragraph = [line.trimStart()];
+    index += 1;
+    while (index < lines.length && (lines[index] ?? '').trim() !== '' && !startsBlock(lines[index] ?? '')) {
+      refuseUnsupportedLine(lines[index] ?? '', lines[index + 1]);
+      paragraph.push((lines[index] ?? '').trimStart());
+      index += 1;
+    }
+    blocks.push(textBlock('paragraph', paragraph.join('\n')));
+  }
+  return blocks;
+};
+
+export const normalizeHeading = (heading: string): string =>
+  heading
+    .trim()
+    .replace(/^#+\s*/, '')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+
+const headingLevel = (node: EditorNode): number => (typeof node.attrs?.level === 'number' ? node.attrs.level : 1);
+
+export const findSectionBlocks = (document: EditorNode, heading: string) => {
+  const blocks = document.content ?? [];
+  const headings = blocks.flatMap((block) =>
+    block.type === 'heading'
+      ? [
+          {
+            block,
+            level: headingLevel(block),
+            text: (block.content ?? []).map((child) => inlineText(child, true)).join(''),
+          },
+        ]
+      : [],
+  );
+  const matches = headings.filter((candidate) => normalizeHeading(candidate.text) === normalizeHeading(heading));
+  const [match] = matches;
+  if (match === undefined) {
+    const listed = headings.slice(0, 50).map((candidate) => `${'#'.repeat(candidate.level)} ${candidate.text}`);
+    throw new Error(
+      `No heading matches "${heading}". Nothing changed.${listed.length > 0 ? ` The page's headings: ${listed.join('; ')}.` : ' The page has no headings.'}`,
+    );
+  }
+  if (matches.length > 1) {
+    throw new Error(
+      `"${heading}" matches ${matches.length} headings, so the section is ambiguous; give one of them different text with edit_page first. Nothing changed.`,
+    );
+  }
+  const start = blocks.indexOf(match.block);
+  const next = blocks.findIndex(
+    (block, index) => index > start && block.type === 'heading' && headingLevel(block) <= match.level,
+  );
+  return { heading: match.block, text: match.text, body: blocks.slice(start + 1, next === -1 ? blocks.length : next) };
+};
+
+export const markdownToBlocks = (markdown: string): EditorNode[] =>
+  parseBlocks(markdown.replaceAll('\r\n', '\n').split('\n'));
+
 type Member = { id: string; name: string };
 
 const commentLine = (line: string, members: Map<string, Member>): EditorNode[] => {
@@ -948,6 +1325,16 @@ export type EditPageResult = {
   editedInPlace: boolean;
   liveMerge: boolean;
   liveMergeSkipped?: string;
+};
+
+export type SectionOperation = 'replace' | 'append' | 'prepend' | 'delete';
+
+export type EditSectionInput = {
+  pageId: string;
+  heading: string;
+  operation: SectionOperation;
+  markdown?: string;
+  expectedUpdatedAt?: string;
 };
 
 export type EditPageInput = {
@@ -1570,6 +1957,68 @@ export const createDocmostClient = (config: DocmostConfig) => {
             ...liveMergeSkipped,
           }
         : await editLivePage(live, editorPage, oldText, newText, input.replaceAll);
+    } finally {
+      live?.close();
+    }
+  };
+
+  const editSection = async (input: EditSectionInput) => {
+    const expectedTime = parseExpectedUpdatedAt(input.expectedUpdatedAt);
+    const newBlocks = input.operation === 'delete' ? [] : markdownToBlocks(input.markdown ?? '');
+    if (input.operation !== 'delete' && newBlocks.length === 0) {
+      throw new DocmostError('markdown has no content to write. Nothing changed.');
+    }
+    const editorPage = await post('/pages/info', { pageId: normalizePageReference(input.pageId) }, editorPageSchema);
+    refuseStaleWrite(editorPage, input.expectedUpdatedAt, expectedTime);
+    const attempt = await openLive(editorPage.id);
+    const live = 'live' in attempt ? attempt.live : undefined;
+    try {
+      const document = live?.document ?? editorPage.content ?? { type: 'doc' };
+      const section = findSectionBlocks(document, input.heading);
+      const removed =
+        input.operation === 'delete'
+          ? [section.heading, ...section.body]
+          : input.operation === 'replace'
+            ? section.body
+            : [];
+      const after = input.operation === 'append' ? (section.body.at(-1) ?? section.heading) : section.heading;
+      const result = {
+        section: section.text,
+        operation: input.operation,
+        blocksRemoved: removed.length,
+        blocksAdded: newBlocks.length,
+        commentHighlightsRemoved: new Set(removed.flatMap(commentIdsIn)).size,
+      };
+      const { content: _content, ...pageFields } = editorPage;
+      if (live !== undefined) {
+        try {
+          live.transact(() => {
+            live.deleteBlocks(removed);
+            live.insertBlocks(input.operation === 'delete' ? undefined : after, newBlocks);
+          });
+          await live.confirm(LIVE_CONFIRM_TIMEOUT_MS);
+        } catch (error) {
+          throw error instanceof LiveUnconfirmedError ? new DocmostError(error.message) : error;
+        }
+        return { page: { ...pageFields, updatedAt: null, markdown: '' }, ...result, liveMerge: true };
+      }
+      const blocks = document.content ?? [];
+      const kept = blocks.filter((block) => !removed.includes(block));
+      const insertAt = input.operation === 'delete' ? 0 : kept.indexOf(after) + 1;
+      const content = { ...document, content: [...kept.slice(0, insertAt), ...newBlocks, ...kept.slice(insertAt)] };
+      const page = toPage(
+        await post(
+          '/pages/update',
+          { pageId: editorPage.id, content, operation: 'replace', format: 'json' },
+          pageSchema,
+        ),
+      );
+      return {
+        page,
+        ...result,
+        liveMerge: false,
+        ...('skipped' in attempt ? { liveMergeSkipped: attempt.skipped } : {}),
+      };
     } finally {
       live?.close();
     }
@@ -2314,6 +2763,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
     createPage,
     updatePage,
     editPage,
+    editSection,
     movePage,
     deletePage,
     restorePage,
