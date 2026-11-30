@@ -120,7 +120,7 @@ test('creates a space, then renames it and changes its slug and description as i
   const refused = await server.call('update_space', { spaceId: SPACE_ID, name: 'Everyone' });
   assert.equal(refused.text, 'Docmost /spaces/update failed (403): Forbidden');
 
-  const renamed = await server.call('update_space', { spaceId: 'space-2', name: 'Engineering team', slug: 'eng' });
+  const renamed = await server.call('update_space', { spaceId: 'space-2', name: 'Engineering team', slug: 'ENG' });
   assert.equal(renamed.isError, false, renamed.text);
   assert.equal(JSON.parse(renamed.text).name, 'Engineering team');
   const unchanged = await server.call('update_space', { spaceId: 'space-2', slug: 'eng' });

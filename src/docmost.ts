@@ -2102,7 +2102,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
 
   const updateSpace = async (input: UpdateSpaceInput): Promise<DocmostSpace> => {
     const current = await post('/spaces/info', { spaceId: input.spaceId }, spaceSchema);
-    const slug = input.slug === current.slug ? undefined : input.slug;
+    const slug = input.slug?.toLowerCase() === current.slug.toLowerCase() ? undefined : input.slug;
     if (input.name === undefined && slug === undefined && input.description === undefined) {
       return current;
     }
