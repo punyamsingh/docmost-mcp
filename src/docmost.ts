@@ -1196,7 +1196,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
       const needsMfa = loginBody.success && (loginBody.data.data?.userHasMfa || loginBody.data.data?.requiresMfaSetup);
       throw new DocmostError(
         needsMfa
-          ? 'Docmost login needs MFA for this account, which this server cannot complete; use an account without MFA.'
+          ? 'Docmost login needs MFA for this account, which this server cannot complete; set DOCMOST_AUTH_TOKEN to the authToken cookie of a browser signed in to Docmost instead.'
           : 'Docmost login returned no session token.',
       );
     }
@@ -1222,7 +1222,9 @@ export const createDocmostClient = (config: DocmostConfig) => {
   };
 
   const getToken = (): Promise<string> =>
-    tokenPromise ?? setTokenPromise(readCachedToken().then((cachedToken) => cachedToken ?? login()));
+    config.authToken !== undefined
+      ? Promise.resolve(config.authToken)
+      : (tokenPromise ?? setTokenPromise(readCachedToken().then((cachedToken) => cachedToken ?? login())));
 
   const authorizedRequest = async (
     endpoint: string,
@@ -1238,6 +1240,12 @@ export const createDocmostClient = (config: DocmostConfig) => {
 
     const usedToken = getToken();
     let response = await send(await usedToken);
+    if (response.status === 401 && config.authToken !== undefined) {
+      throw new DocmostError(
+        'Docmost rejected DOCMOST_AUTH_TOKEN (401): the session has expired or was signed out. Copy a fresh authToken cookie from a browser signed in to Docmost.',
+        401,
+      );
+    }
     if (response.status === 401) {
       const freshToken = tokenPromise === usedToken ? setTokenPromise(login()) : getToken();
       response = await send(await freshToken);

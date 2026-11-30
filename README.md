@@ -96,7 +96,7 @@ Docmost threads are one level deep, so a reply to a reply is posted in the same 
 
 - Node.js 22.18 or newer
 - Docmost v0.70 or newer
-- A Docmost account without MFA. Edits are attributed to this account in page history, so each person should use their own.
+- A Docmost account. Edits are attributed to this account in page history, so each person should use their own. An account with MFA signs in with a session token instead of a password, as described below.
 
 ## Setup
 
@@ -159,6 +159,10 @@ The client stores these values in its own config file in plain text, the same as
 
 After the first login the session token is cached in `~/.cache/docmost-mcp/` (or `$XDG_CACHE_HOME/docmost-mcp/`), with file mode `600`. Restarting the client therefore does not open a new Docmost session each time. A new login happens automatically when the token expires or is revoked.
 
+### Accounts with MFA
+
+The server can't complete a second factor, so an account with MFA signs in with a browser session instead. Sign in to Docmost in a browser, copy the value of its `authToken` cookie (in the browser's developer tools, under the site's cookies), and set `DOCMOST_AUTH_TOKEN` to it in place of `DOCMOST_EMAIL` and `DOCMOST_PASSWORD`. Treat the token like a password. It stops working when the session expires or you sign out, and the server then asks for a fresh one rather than logging in again.
+
 ### From a clone
 
 ```bash
@@ -202,7 +206,7 @@ The server still logs in to Docmost with its own `DOCMOST_*` variables, so every
 - The HTTP transport is stateless: it keeps no MCP sessions, so it sends no server-initiated notifications and serves no `GET` stream.
 - `search_pages` offers a next `offset` only when a full page of results came back. Docmost drops pages the account can't open after counting, so a short page can still have more results after it.
 - Docmost returns revisions only as editor JSON, so `get_page_revision` converts them to Markdown itself; content Markdown can't hold, such as diagrams or embeds, comes back as a link or is left out.
-- Accounts with MFA cannot log in, because the server has no way to complete the second factor.
+- Accounts with MFA need `DOCMOST_AUTH_TOKEN`, which has to be copied again from a browser whenever the session expires.
 - When the collaboration websocket can't be reached, `edit_page` falls back to writing the saved page. Docmost saves what people type 10 to 45 seconds after they type it, so in that case text typed in that window by someone with the page open can be lost.
 - Docmost's import task doesn't record the pages it created, so `import_files` takes the space's new root pages as the import's. A root page someone else creates in that space during the import is reported, and moved under `parentPageId`, with it.
 - Before a whole-body rewrite the server compares the live text with the saved text, not formatting, so bold or colour added in the last 45 seconds without typing can still be lost by a rewrite.

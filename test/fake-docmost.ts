@@ -1404,6 +1404,11 @@ export const startFakeDocmost = async (
     uploads: () => uploads,
     loginCount: () => loginCount,
     revokeTokens: () => validTokens.clear(),
+    issueToken: () => {
+      const token = `browser-token-${validTokens.size + 1}`;
+      validTokens.add(token);
+      return token;
+    },
     rejectUpdates: (status: number, message: string) => {
       updateRejection = { status, message };
     },
