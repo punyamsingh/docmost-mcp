@@ -11,6 +11,7 @@ export type DocmostConfig = {
   baseUrl: string;
   email: string;
   password: string;
+  authToken: string | undefined;
   sessionFile: string;
   collabUrl: string;
   importWaitMs: number;
@@ -35,12 +36,16 @@ const loadEnvFile = () => {
 export const loadConfig = (): DocmostConfig => {
   loadEnvFile();
 
-  const missingVariables = ['DOCMOST_URL', 'DOCMOST_EMAIL', 'DOCMOST_PASSWORD'].filter(
-    (variableName) => !process.env[variableName],
-  );
+  const authToken = process.env.DOCMOST_AUTH_TOKEN?.trim().replace(/^authToken=/, '') || undefined;
+  if (authToken !== undefined && (process.env.DOCMOST_EMAIL || process.env.DOCMOST_PASSWORD)) {
+    throw new Error('Set DOCMOST_AUTH_TOKEN or DOCMOST_EMAIL and DOCMOST_PASSWORD, not both.');
+  }
+  const missingVariables = (
+    authToken === undefined ? ['DOCMOST_URL', 'DOCMOST_EMAIL', 'DOCMOST_PASSWORD'] : ['DOCMOST_URL']
+  ).filter((variableName) => !process.env[variableName]);
   if (missingVariables.length > 0) {
     throw new Error(
-      `Missing ${missingVariables.join(', ')}. Pass them as env vars in your MCP client config, or put them in ${envFilePath}.`,
+      `Missing ${missingVariables.join(', ')}. Pass them as env vars in your MCP client config, or put them in ${envFilePath}.${authToken === undefined ? ' For an account with MFA, set DOCMOST_AUTH_TOKEN instead of the email and password.' : ''}`,
     );
   }
 
@@ -60,6 +65,7 @@ export const loadConfig = (): DocmostConfig => {
     baseUrl,
     email,
     password: process.env.DOCMOST_PASSWORD ?? '',
+    authToken,
     sessionFile: join(cacheDirectory, `session-${accountKey}.json`),
     collabUrl: collabUrl.toString(),
     importWaitMs: importWaitSeconds * 1000,

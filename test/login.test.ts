@@ -40,3 +40,44 @@ test('a failed login is not cached, and the right password then logs in', async 
   assert.match(result.text, /General/);
   assert.equal(docmost.loginCount(), 3);
 });
+
+test('DOCMOST_AUTH_TOKEN signs in without a login, and an expired one says to copy a fresh cookie', async (t) => {
+  const docmost = await startFakeDocmost([makePage({ id: 'p1', markdown: 'hello' })]);
+  const server = await startServer(docmost.url, {
+    env: { DOCMOST_EMAIL: '', DOCMOST_PASSWORD: '', DOCMOST_AUTH_TOKEN: `authToken=${docmost.issueToken()}` },
+  });
+  t.after(async () => {
+    await server.close();
+    await docmost.close();
+  });
+
+  const page = await server.call('get_page', { pageId: 'p1' });
+  assert.equal(page.isError, false, page.text);
+  assert.equal(docmost.loginCount(), 0);
+
+  docmost.revokeTokens();
+  const expired = await server.call('get_page', { pageId: 'p1' });
+  assert.equal(expired.isError, true);
+  assert.match(expired.text, /^Docmost rejected DOCMOST_AUTH_TOKEN \(401\): the session has expired or was signed out/);
+  assert.equal(docmost.loginCount(), 0);
+});
+
+test('a token alongside an email and password, or neither, is refused with what to set', async (t) => {
+  const docmost = await startFakeDocmost([]);
+  const both = await startServer(docmost.url, { env: { DOCMOST_AUTH_TOKEN: 'token' } });
+  const neither = await startServer(docmost.url, { env: { DOCMOST_EMAIL: '', DOCMOST_PASSWORD: '' } });
+  t.after(async () => {
+    await both.close();
+    await neither.close();
+    await docmost.close();
+  });
+
+  assert.equal(
+    (await both.call('list_spaces')).text,
+    'Set DOCMOST_AUTH_TOKEN or DOCMOST_EMAIL and DOCMOST_PASSWORD, not both.',
+  );
+  assert.match(
+    (await neither.call('list_spaces')).text,
+    /^Missing DOCMOST_EMAIL, DOCMOST_PASSWORD\. .* For an account with MFA, set DOCMOST_AUTH_TOKEN instead of the email and password\.$/,
+  );
+});
