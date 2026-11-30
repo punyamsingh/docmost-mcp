@@ -13,7 +13,7 @@ claude mcp add docmost --scope user \
   -e DOCMOST_URL=https://docs.example.com \
   -e DOCMOST_EMAIL=you@example.com \
   -e DOCMOST_PASSWORD='your-password' \
-  -- npx -y @punyamsingh/docmost-mcp
+  -- npx -y @punyamsingh/docmost-mcp@1
 ```
 
 That is all Claude Code needs; config for Claude Desktop, Cursor and VS Code is under [Setup](#setup).
@@ -116,7 +116,7 @@ claude mcp add docmost --scope user \
   -e DOCMOST_URL=https://docs.example.com \
   -e DOCMOST_EMAIL=you@example.com \
   -e DOCMOST_PASSWORD='your-password' \
-  -- npx -y @punyamsingh/docmost-mcp
+  -- npx -y @punyamsingh/docmost-mcp@1
 ```
 
 ### Claude Desktop, Cursor and other clients
@@ -128,7 +128,7 @@ Add the following to the client's MCP config (`claude_desktop_config.json`, `~/.
   "mcpServers": {
     "docmost": {
       "command": "npx",
-      "args": ["-y", "@punyamsingh/docmost-mcp"],
+      "args": ["-y", "@punyamsingh/docmost-mcp@1"],
       "env": {
         "DOCMOST_URL": "https://docs.example.com",
         "DOCMOST_EMAIL": "you@example.com",
@@ -149,7 +149,7 @@ Add the following to `.vscode/mcp.json` in a workspace, or to your user MCP conf
     "docmost": {
       "type": "stdio",
       "command": "npx",
-      "args": ["-y", "@punyamsingh/docmost-mcp"],
+      "args": ["-y", "@punyamsingh/docmost-mcp@1"],
       "env": {
         "DOCMOST_URL": "https://docs.example.com",
         "DOCMOST_EMAIL": "you@example.com",
@@ -160,7 +160,7 @@ Add the following to `.vscode/mcp.json` in a workspace, or to your user MCP conf
 }
 ```
 
-To run the latest code on GitHub instead of the npm release, replace `@punyamsingh/docmost-mcp` with `github:punyamsingh/docmost-mcp`. The first start is slower because it builds from source.
+The `@1` keeps you on 1.x releases, which add tools and settings but keep the existing ones working; a future 2.0 is only used once you change it to `@2`. To run the latest code on GitHub instead of the npm release, replace `@punyamsingh/docmost-mcp@1` with `github:punyamsingh/docmost-mcp`. The first start is slower because it builds from source.
 
 The client stores these values in its own config file in plain text, the same as a `.env` file would, so use a config file only you can read.
 
@@ -192,7 +192,7 @@ The server speaks stdio by default. To serve [Streamable HTTP](https://modelcont
 
 ```bash
 DOCMOST_URL=https://docs.example.com DOCMOST_EMAIL=you@example.com DOCMOST_PASSWORD='your-password' \
-  npx -y @punyamsingh/docmost-mcp --http --port 3000
+  npx -y @punyamsingh/docmost-mcp@1 --http --port 3000
 ```
 
 Clients connect to `http://127.0.0.1:3000/mcp`, for example `claude mcp add --transport http docmost http://127.0.0.1:3000/mcp`.
