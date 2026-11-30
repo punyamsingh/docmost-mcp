@@ -36,10 +36,12 @@ const loadEnvFile = () => {
 export const loadConfig = (): DocmostConfig => {
   loadEnvFile();
 
-  const authToken = process.env.DOCMOST_AUTH_TOKEN?.trim().replace(/^authToken=/, '') || undefined;
-  if (authToken !== undefined && (process.env.DOCMOST_EMAIL || process.env.DOCMOST_PASSWORD)) {
-    throw new Error('Set DOCMOST_AUTH_TOKEN or DOCMOST_EMAIL and DOCMOST_PASSWORD, not both.');
+  const tokenSetting = process.env.DOCMOST_AUTH_TOKEN?.trim().replace(/^authToken=/, '') || undefined;
+  const hasPassword = Boolean(process.env.DOCMOST_EMAIL && process.env.DOCMOST_PASSWORD);
+  if (tokenSetting !== undefined && hasPassword) {
+    console.error('DOCMOST_AUTH_TOKEN is ignored because DOCMOST_EMAIL and DOCMOST_PASSWORD are set.');
   }
+  const authToken = hasPassword ? undefined : tokenSetting;
   const missingVariables = (
     authToken === undefined ? ['DOCMOST_URL', 'DOCMOST_EMAIL', 'DOCMOST_PASSWORD'] : ['DOCMOST_URL']
   ).filter((variableName) => !process.env[variableName]);
