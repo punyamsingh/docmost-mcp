@@ -25,42 +25,37 @@ const statusWithHost = (url: string, host: string, token: string) =>
       .end(body);
   });
 
-test('lists the 29 tools with their annotations and sends the instructions', async (t) => {
+test('lists the 24 tools with their annotations and sends the instructions', async (t) => {
   const { docmost, server } = await startHarness(t, []);
   const { tools } = await server.client.listTools();
   const readOnly = { readOnlyHint: true, openWorldHint: true };
   const write = { readOnlyHint: false, idempotentHint: false, openWorldHint: true };
 
   assert.deepEqual(Object.fromEntries(tools.map((tool) => [tool.name, tool.annotations])), {
-    list_spaces: readOnly,
+    get_workspace: readOnly,
+    list_members: readOnly,
     create_space: { ...write, destructiveHint: false },
     update_space: { ...write, destructiveHint: true, idempotentHint: true },
     list_pages: readOnly,
-    search_pages: readOnly,
+    find_pages: readOnly,
     get_page: readOnly,
     list_page_history: readOnly,
-    get_current_user: readOnly,
-    list_workspace_members: readOnly,
-    list_backlinks: readOnly,
-    update_page_labels: { ...write, destructiveHint: false, idempotentHint: true },
-    find_pages_by_label: readOnly,
+    list_page_links: readOnly,
     create_page: { ...write, destructiveHint: false },
     update_page: { ...write, destructiveHint: true },
     replace_page_text: { ...write, destructiveHint: true },
-    move_page: { ...write, destructiveHint: false, idempotentHint: true },
+    move_page: { ...write, destructiveHint: false },
     delete_page: { ...write, destructiveHint: true, idempotentHint: true },
     restore_page: { ...write, destructiveHint: true },
-    list_trash: readOnly,
-    duplicate_page: { ...write, destructiveHint: false },
     list_comments: readOnly,
-    add_comment: { ...write, destructiveHint: false },
+    create_comment: { ...write, destructiveHint: false },
     update_comment: { ...write, destructiveHint: true, idempotentHint: true },
     delete_comment: { ...write, destructiveHint: true },
     upload_attachment: { ...write, destructiveHint: false },
     list_attachments: readOnly,
     delete_attachment: { ...write, destructiveHint: true },
     export_pages: { ...write, destructiveHint: false },
-    import_files: { ...write, destructiveHint: false },
+    import_pages: { ...write, destructiveHint: false },
   });
   assert.match(server.client.getInstructions() ?? '', /Read a page with get_page before changing it/);
   const packageJson = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
@@ -74,16 +69,13 @@ test('read-only mode lists only the tools that leave Docmost unchanged, and reje
   assert.deepEqual(
     tools.map((tool) => tool.name),
     [
-      'list_spaces',
+      'get_workspace',
+      'list_members',
       'list_pages',
-      'search_pages',
+      'find_pages',
       'get_page',
       'list_page_history',
-      'get_current_user',
-      'list_workspace_members',
-      'list_backlinks',
-      'find_pages_by_label',
-      'list_trash',
+      'list_page_links',
       'list_comments',
       'list_attachments',
       'export_pages',

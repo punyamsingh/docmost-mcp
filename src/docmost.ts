@@ -2671,7 +2671,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
     }
     if (!pathStats.isFile() || (extension !== '.zip' && !PAGE_IMPORT_TYPES.has(extension))) {
       throw new DocmostError(
-        `Refused: import_files takes a .md, .html or .zip file or a folder, not ${fullPath}. Nothing was created.`,
+        `Refused: import_pages takes a .md, .html or .zip file or a folder, not ${fullPath}. Nothing was created.`,
       );
     }
     if (extension !== '.zip' && pathStats.size > MAX_PAGE_IMPORT_BYTES) {

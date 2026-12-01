@@ -107,10 +107,12 @@ test('list_comments with includeResolved shows every thread', async (t) => {
   );
 });
 
-test('add_comment without a quote posts a page comment split into paragraphs', async (t) => {
+test('create_comment without a quote posts a page comment split into paragraphs', async (t) => {
   const { docmost, server } = await startHarness(t, [launchPage()]);
 
-  const result = resultOf(await server.call('add_comment', { pageId: 'p1', text: 'First line.\n\nSecond paragraph.' }));
+  const result = resultOf(
+    await server.call('create_comment', { pageId: 'p1', text: 'First line.\n\nSecond paragraph.' }),
+  );
   assert.equal(result.type, 'page');
   assert.equal(result.anchored, undefined);
   const [comment] = docmost.comments();
@@ -118,12 +120,12 @@ test('add_comment without a quote posts a page comment split into paragraphs', a
   assert.deepEqual(comment?.content, commentBody('First line.', 'Second paragraph.'));
 });
 
-test('add_comment with a quote anchors the comment to exactly that text', async (t) => {
+test('create_comment with a quote anchors the comment to exactly that text', async (t) => {
   const { docmost, server } = await startHarness(t, [launchPage()]);
   await openTestEditor(t, docmost, 'p1');
 
   const result = resultOf(
-    await server.call('add_comment', { pageId: 'p1', text: 'Is this still right?', quote: 'on Monday' }),
+    await server.call('create_comment', { pageId: 'p1', text: 'Is this still right?', quote: 'on Monday' }),
   );
   assert.equal(result.anchored, true);
   assert.equal(docmost.comments()[0]?.selection, 'on Monday');
@@ -136,35 +138,35 @@ test('add_comment with a quote anchors the comment to exactly that text', async 
   );
 });
 
-test('add_comment refuses a quote that is not on the page', async (t) => {
+test('create_comment refuses a quote that is not on the page', async (t) => {
   const { docmost, server } = await startHarness(t, [launchPage()]);
 
   refusal(
-    await server.call('add_comment', { pageId: 'p1', text: 'Note', quote: 'on Friday' }),
+    await server.call('create_comment', { pageId: 'p1', text: 'Note', quote: 'on Friday' }),
     /Refused: the quote was not found/,
   );
   assert.deepEqual(docmost.commentWrites(), []);
 });
 
-test('add_comment refuses a quote that appears twice', async (t) => {
+test('create_comment refuses a quote that appears twice', async (t) => {
   const page = launchPage(paragraph(text('Monday first.')), paragraph(text('Then Monday again.')));
   const { docmost, server } = await startHarness(t, [page]);
 
   refusal(
-    await server.call('add_comment', { pageId: 'p1', text: 'Note', quote: 'Monday' }),
+    await server.call('create_comment', { pageId: 'p1', text: 'Note', quote: 'Monday' }),
     /appears 2 times; include more surrounding text/,
   );
   assert.deepEqual(docmost.commentWrites(), []);
 });
 
-test('add_comment counts overlapping occurrences when checking that a quote is unique', async (t) => {
+test('create_comment counts overlapping occurrences when checking that a quote is unique', async (t) => {
   const { docmost, server } = await startHarness(t, [launchPage(paragraph(text('Status: aaa.')))]);
 
-  refusal(await server.call('add_comment', { pageId: 'p1', text: 'Note', quote: 'aa' }), /appears 2 times/);
+  refusal(await server.call('create_comment', { pageId: 'p1', text: 'Note', quote: 'aa' }), /appears 2 times/);
   assert.deepEqual(docmost.commentWrites(), []);
 });
 
-test('add_comment refuses a quote crossing a mention, spanning lines, or inside a code block', async (t) => {
+test('create_comment refuses a quote crossing a mention, spanning lines, or inside a code block', async (t) => {
   const mention = { type: 'mention', attrs: { id: 'm1', label: 'Priya', entityType: 'user', entityId: PRIYA.id } };
   const page = launchPage(paragraph(text('Intro line.')), paragraph(text('Ask '), mention, text(' today.')), {
     type: 'codeBlock',
@@ -173,59 +175,62 @@ test('add_comment refuses a quote crossing a mention, spanning lines, or inside 
   const { docmost, server } = await startHarness(t, [page]);
 
   refusal(
-    await server.call('add_comment', { pageId: 'p1', text: 'Note', quote: 'Ask @Priya today' }),
+    await server.call('create_comment', { pageId: 'p1', text: 'Note', quote: 'Ask @Priya today' }),
     /crosses a mention/,
   );
   refusal(
-    await server.call('add_comment', { pageId: 'p1', text: 'Note', quote: 'Intro line.\nAsk' }),
+    await server.call('create_comment', { pageId: 'p1', text: 'Note', quote: 'Intro line.\nAsk' }),
     /spans more than one line/,
   );
   refusal(
-    await server.call('add_comment', { pageId: 'p1', text: 'Note', quote: 'const launch = 1;' }),
+    await server.call('create_comment', { pageId: 'p1', text: 'Note', quote: 'const launch = 1;' }),
     /inside a code block/,
   );
   assert.deepEqual(docmost.commentWrites(), []);
 });
 
-test('add_comment refuses a quote that already has a comment highlight', async (t) => {
+test('create_comment refuses a quote that already has a comment highlight', async (t) => {
   const page = launchPage(paragraph(text('The launch is '), text('on Monday', [commentMark('c-old')]), text('.')));
   const { docmost, server } = await startHarness(t, [page]);
   await openTestEditor(t, docmost, 'p1');
 
-  refusal(await server.call('add_comment', { pageId: 'p1', text: 'Note', quote: 'Monday' }), /already has a comment/);
+  refusal(
+    await server.call('create_comment', { pageId: 'p1', text: 'Note', quote: 'Monday' }),
+    /already has a comment/,
+  );
   assert.deepEqual(docmost.commentWrites(), []);
   assert.deepEqual(docmost.liveJson('p1'), page.json);
 });
 
-test('add_comment reports anchored: false when Docmost saves the comment without its highlight', async (t) => {
+test('create_comment reports anchored: false when Docmost saves the comment without its highlight', async (t) => {
   const { docmost, server } = await startHarness(t, [launchPage()]);
   docmost.dropCommentMarks();
 
-  const result = resultOf(await server.call('add_comment', { pageId: 'p1', text: 'Note', quote: 'on Monday' }));
+  const result = resultOf(await server.call('create_comment', { pageId: 'p1', text: 'Note', quote: 'on Monday' }));
   assert.equal(result.anchored, false);
   assert.match(result.anchorMissing, /did not add its highlight within 5 s/);
   assert.equal(docmost.comments().length, 1);
 });
 
-test('add_comment with a quote refuses when the live document cannot be reached', async (t) => {
+test('create_comment with a quote refuses when the live document cannot be reached', async (t) => {
   const { docmost, server } = await startHarness(t, [launchPage()], { collabUrl: await closedPortUrl() });
 
-  refusal(await server.call('add_comment', { pageId: 'p1', text: 'Note', quote: 'on Monday' }), /can't be anchored/);
+  refusal(await server.call('create_comment', { pageId: 'p1', text: 'Note', quote: 'on Monday' }), /can't be anchored/);
   assert.deepEqual(docmost.commentWrites(), []);
 });
 
-test('add_comment anchors a quote for an account that can comment but not edit', async (t) => {
+test('create_comment anchors a quote for an account that can comment but not edit', async (t) => {
   const { docmost, server } = await startHarness(t, [launchPage()]);
   docmost.setCollabMode('readOnly');
 
-  const result = resultOf(await server.call('add_comment', { pageId: 'p1', text: 'Note', quote: 'on Monday' }));
+  const result = resultOf(await server.call('create_comment', { pageId: 'p1', text: 'Note', quote: 'on Monday' }));
   assert.equal(result.anchored, true);
 });
 
 test('@[Full Name] mentions the one member with that name, and list_comments shows it', async (t) => {
   const { docmost, server } = await startHarness(t, [launchPage()], { members: [PRIYA] });
 
-  resultOf(await server.call('add_comment', { pageId: 'p1', text: '@[priya sharma] can you check?' }));
+  resultOf(await server.call('create_comment', { pageId: 'p1', text: '@[priya sharma] can you check?' }));
   const [comment] = docmost.comments();
   const [mentionNode, rest] = commentParagraph(comment?.content);
   assert.deepEqual(mentionNode?.attrs && { ...mentionNode.attrs, id: 'any' }, {
@@ -246,11 +251,11 @@ test('a mention with no member, or several, of that name is refused', async (t) 
   });
 
   refusal(
-    await server.call('add_comment', { pageId: 'p1', text: '@[Nobody] hi' }),
+    await server.call('create_comment', { pageId: 'p1', text: '@[Nobody] hi' }),
     /no member is named "Nobody"; closest: Nobody Else/,
   );
   refusal(
-    await server.call('add_comment', { pageId: 'p1', text: '@[Priya Sharma] hi' }),
+    await server.call('create_comment', { pageId: 'p1', text: '@[Priya Sharma] hi' }),
     /2 members are named "Priya Sharma"/,
   );
   assert.deepEqual(docmost.commentWrites(), []);
@@ -262,24 +267,26 @@ test('a mention is refused when the people search is full, since uniqueness cann
     members: [{ id: 'user-sam', name: 'Sam' }, ...others],
   });
 
-  refusal(await server.call('add_comment', { pageId: 'p1', text: '@[Sam] hi' }), /at least 100 members match "Sam"/);
+  refusal(await server.call('create_comment', { pageId: 'p1', text: '@[Sam] hi' }), /at least 100 members match "Sam"/);
   assert.deepEqual(docmost.commentWrites(), []);
 });
 
 test('a bare @ or an email address stays plain text', async (t) => {
   const { docmost, server } = await startHarness(t, [launchPage()]);
 
-  resultOf(await server.call('add_comment', { pageId: 'p1', text: 'Mail a@b.test or ping @someone' }));
+  resultOf(await server.call('create_comment', { pageId: 'p1', text: 'Mail a@b.test or ping @someone' }));
   assert.deepEqual(docmost.comments()[0]?.content, commentBody('Mail a@b.test or ping @someone'));
   assert.equal(docmost.requests.filter((entry) => entry.endpoint === '/search/suggest').length, 0);
 });
 
-test('add_comment with parentCommentId replies under a top-level comment', async (t) => {
+test('create_comment with parentCommentId replies under a top-level comment', async (t) => {
   const { docmost, server } = await startHarness(t, [launchPage()], {
     comments: [makeComment({ id: 'c1', pageId: 'p1' })],
   });
 
-  const result = resultOf(await server.call('add_comment', { pageId: 'p1', parentCommentId: 'c1', text: 'Agreed.' }));
+  const result = resultOf(
+    await server.call('create_comment', { pageId: 'p1', parentCommentId: 'c1', text: 'Agreed.' }),
+  );
   assert.equal(result.threadId, 'c1');
   assert.equal(result.note, undefined);
   assert.equal(docmost.comments().find((comment) => comment.id === result.id)?.parentCommentId, 'c1');
@@ -289,11 +296,11 @@ test('a reply on another page, a reply with a quote, and an empty comment update
   const { docmost, server } = await startHarness(t, [launchPage(), makePage({ id: 'p2' })], { comments: thread() });
 
   refusal(
-    await server.call('add_comment', { pageId: 'p2', parentCommentId: 'c1', text: 'Hi' }),
+    await server.call('create_comment', { pageId: 'p2', parentCommentId: 'c1', text: 'Hi' }),
     /Comment c1 is on another page, not p2\. Nothing was posted\./,
   );
   refusal(
-    await server.call('add_comment', { pageId: 'p1', parentCommentId: 'c1', text: 'Hi', quote: 'launch' }),
+    await server.call('create_comment', { pageId: 'p1', parentCommentId: 'c1', text: 'Hi', quote: 'launch' }),
     /takes no quote/,
   );
   refusal(await server.call('update_comment', { commentId: 'c1' }), /Provide text or resolved/);
@@ -304,10 +311,12 @@ test('a reply on another page, a reply with a quote, and an empty comment update
   assert.deepEqual(docmost.commentWrites(), []);
 });
 
-test('add_comment with parentCommentId on a reply posts into the same thread and says so', async (t) => {
+test('create_comment with parentCommentId on a reply posts into the same thread and says so', async (t) => {
   const { docmost, server } = await startHarness(t, [launchPage()], { comments: thread() });
 
-  const result = resultOf(await server.call('add_comment', { pageId: 'p1', parentCommentId: 'r1', text: 'Agreed.' }));
+  const result = resultOf(
+    await server.call('create_comment', { pageId: 'p1', parentCommentId: 'r1', text: 'Agreed.' }),
+  );
   assert.equal(result.threadId, 'c1');
   assert.match(result.note, /Posted in thread c1/);
   assert.equal(docmost.comments().find((comment) => comment.id === result.id)?.parentCommentId, 'c1');
@@ -495,7 +504,7 @@ test('an unknown comment or page is refused with Docmost’s reason', async (t) 
   const { server } = await startHarness(t, [launchPage()]);
 
   refusal(
-    await server.call('add_comment', { pageId: 'p1', parentCommentId: 'missing', text: 'Hi' }),
+    await server.call('create_comment', { pageId: 'p1', parentCommentId: 'missing', text: 'Hi' }),
     /Comment not found/,
   );
   refusal(await server.call('list_comments', { pageId: 'missing' }), /Page not found/);

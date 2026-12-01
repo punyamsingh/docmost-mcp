@@ -30,39 +30,34 @@ Docmost's official MCP server and API keys are part of its paid Enterprise editi
 
 | Tool | What it does |
 |---|---|
-| `list_spaces` | Lists the spaces the account can see, with their ids |
+| `get_workspace` | Returns the workspace with its member count, the account the server is signed in as with its email and role, and the spaces it can see with their ids |
+| `list_members` | Lists the workspace's members with names, emails and roles, optionally filtered by name or email |
 | `create_space` | Creates a space with a name and slug; needs a workspace admin |
 | `update_space` | Renames a space or changes its slug or description; needs space admin rights |
-| `list_pages` | Lists the root pages of a space, or the children of a page, with each page's `updatedAt` on Docmost 0.97 and newer; with `recent`, or with neither, lists recently updated pages across the account's spaces or within one |
-| `search_pages` | Full-text search, optionally within one space, with each result's `spaceId` and `updatedAt`; `offset` pages through more results |
+| `list_pages` | Lists the root pages of a space, or the children of a page, with each page's `updatedAt` on Docmost 0.97 and newer |
+| `find_pages` | Finds pages by full-text `query`, by `label` (Docmost 0.90 and newer) or in a space's trash with `inTrash`; with none of those, lists recently updated pages; optionally within one space, paged by `cursor` |
 | `get_page` | Returns a page as Markdown, 500 lines at a time by default, with its id, space, parent, URL, `updatedAt`, the path of pages above it and, on Docmost 0.90 and newer, its labels; or one heading's `section`; or, with `outline`, only its headings and their line numbers; with `historyId`, reads a saved revision instead |
 | `list_page_history` | Lists a page's saved revisions, newest first, with author, contributors and time |
-| `get_current_user` | Returns the account the server is logged in as, with its email, role, workspace and the workspace's member count |
-| `list_workspace_members` | Lists the workspace's members with names, emails and roles, optionally filtered by name or email |
-| `list_backlinks` | Lists the pages linking to a page, or the pages it links to, on Docmost 0.90 and newer |
-| `update_page_labels` | Adds and removes a page's labels by name and returns the labels afterwards; removing a label the page doesn't have is refused |
-| `find_pages_by_label` | Lists the pages carrying a label, optionally within one space, on Docmost 0.90 and newer |
+| `list_page_links` | Lists the pages linking to a page, or the pages it links to, on Docmost 0.90 and newer |
 | `create_page` | Creates a page from Markdown, at a space root or under a parent page |
-| `update_page` | Replaces, appends to or prepends to a page body, or with `heading` only that heading's section, which can also be deleted; can rename the page or change its icon |
+| `update_page` | Replaces, appends to or prepends to a page body, or with `heading` only that heading's section, which can also be deleted; can rename the page or change its icon; in a call of their own, adds and removes labels by name |
 | `replace_page_text` | Replaces an exact piece of text in a page, in place when it is plain text, leaving the rest of the page as it is |
-| `move_page` | Moves a page and its subpages under another page or to a space root, including into another space |
+| `move_page` | Moves a page and its subpages under another page or to a space root, including into another space; with `copy`, copies them there without comments, or next to the original when no destination is given |
 | `delete_page` | Moves a page and its subpages to the space's trash; never deletes permanently |
 | `restore_page` | Restores a page and its subpages from the trash, or with `historyId` puts a saved revision back as the page's body and title, diagrams, mentions and formatting included |
-| `list_trash` | Lists the pages in a space's trash, newest first, with the ids `restore_page` takes |
-| `duplicate_page` | Copies a page and its subpages, without comments, next to the original, into another space or under a chosen page |
 | `list_comments` | Lists a page's open comment threads with their replies, or every thread with `includeResolved` |
-| `add_comment` | Posts a page comment, an inline comment attached to a `quote` copied from `get_page`, or with `parentCommentId` a reply in that comment's thread |
+| `create_comment` | Posts a page comment, an inline comment attached to a `quote` copied from `get_page`, or with `parentCommentId` a reply in that comment's thread |
 | `update_comment` | Replaces the text of one of the account's own comments, or resolves or reopens a thread with `resolved`; before Docmost 0.98 resolving needs an Enterprise licence |
 | `delete_comment` | Permanently deletes a comment and removes its highlight; a whole thread needs `deleteReplies` |
 | `upload_attachment` | Uploads a local image or file (up to 50 MB) to a page and returns a Markdown image or link to place with `replace_page_text` or `update_page` |
 | `list_attachments` | Lists the files and images uploaded to a page, newest first, on Docmost 0.96 and newer |
 | `delete_attachment` | Permanently deletes a file from a page; needs space admin rights and Docmost 0.97 or newer |
+| `import_pages` | Creates pages from a `.md` or `.html` file, a `.zip`, or a folder, at the space root or under a parent page |
 | `export_pages` | Saves a page as a Markdown or HTML file, or as a `.zip` with its subpages or attachments, or a whole space as a `.zip`, which needs space admin rights, and returns the path and size |
-| `import_files` | Creates pages from a `.md` or `.html` file, a `.zip`, or a folder, at the space root or under a parent page |
 
 Every tool that takes a page accepts a page id, a slug id, or the page URL copied from the browser.
 
-`list_spaces` and `list_pages` return at most 1000 items; a longer list ends with a note saying it was cut short.
+`get_workspace` returns at most 1000 spaces and `list_pages` at most 1000 pages; a longer list comes with a note saying it was cut short.
 
 Pass the `updatedAt` from `get_page` as `expectedUpdatedAt` to `update_page`, and the change is refused if someone changed the page in the meantime. `replace_page_text` reads the current body itself, so it applies on top of other people's changes as long as the text still matches exactly once.
 
@@ -76,7 +71,7 @@ A whole-body rewrite can't be merged, so it is refused while someone with the pa
 
 ### Exports and imports
 
-Paths are on the machine running the server, which over HTTP is not the client's machine. An export given an existing folder saves under Docmost's file name, and refuses to replace a file unless `overwrite: true`. `import_files` uses Docmost's own importer, which turns relative links into page links and uploads the images they point to; a folder is zipped first, and each subfolder becomes a page holding its files' pages. A single file must be under 30 MB, and `.docx` and `.pdf` need Docmost Enterprise. The server waits up to 2 minutes for a `.zip` or folder import, or `DOCMOST_IMPORT_WAIT_SECONDS`, then returns the import's task id if it is still running. With `parentPageId` the new pages are moved under that page; if the move fails they stay at the space root and the result says `moved: false` and why.
+Paths are on the machine running the server, which over HTTP is not the client's machine. An export given an existing folder saves under Docmost's file name, and refuses to replace a file unless `overwrite: true`. `import_pages` uses Docmost's own importer, which turns relative links into page links and uploads the images they point to; a folder is zipped first, and each subfolder becomes a page holding its files' pages. A single file must be under 30 MB, and `.docx` and `.pdf` need Docmost Enterprise. The server waits up to 2 minutes for a `.zip` or folder import, or `DOCMOST_IMPORT_WAIT_SECONDS`, then returns the import's task id if it is still running. With `parentPageId` the new pages are moved under that page; if the move fails they stay at the space root and the result says `moved: false` and why.
 
 ### Sections
 
@@ -208,11 +203,11 @@ Set `DOCMOST_READ_ONLY=true` to offer only the tools that leave Docmost unchange
 - Mentions are looked up through Docmost's people search, 100 people at a time; when 100 or more people match a name, uniqueness can't be confirmed and the mention is refused.
 - `delete_comment` checks a thread for replies just before deleting it. A reply posted in the moment between that check and the delete is deleted with the thread, because Docmost's delete can't be made conditional.
 - The HTTP transport is stateless: it keeps no MCP sessions, so it sends no server-initiated notifications and serves no `GET` stream.
-- `search_pages` offers a next `offset` only when a full page of results came back. Docmost drops pages the account can't open after counting, so a short page can still have more results after it.
+- A `find_pages` search offers a `nextCursor` only when a full page of results came back. Docmost drops pages the account can't open after counting, so a short page can still have more results after it.
 - Docmost returns revisions only as editor JSON, so `get_page` converts them to Markdown itself when reading one; content Markdown can't hold, such as diagrams or embeds, comes back as a link or is left out.
 - Accounts with MFA need `DOCMOST_AUTH_TOKEN`, which has to be copied again from a browser whenever the session expires.
 - When the collaboration websocket can't be reached, `replace_page_text` falls back to writing the saved page. Docmost saves what people type 10 to 45 seconds after they type it, so in that case text typed in that window by someone with the page open can be lost.
-- Docmost's import task doesn't record the pages it created, so `import_files` takes the space's new root pages as the import's. A root page someone else creates in that space during the import is reported, and moved under `parentPageId`, with it.
+- Docmost's import task doesn't record the pages it created, so `import_pages` takes the space's new root pages as the import's. A root page someone else creates in that space during the import is reported, and moved under `parentPageId`, with it.
 - Before a whole-body rewrite the server compares the live text with the saved text, not formatting, so bold or colour added in the last 45 seconds without typing can still be lost by a rewrite.
 
 ## License
