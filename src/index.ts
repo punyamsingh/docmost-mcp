@@ -731,6 +731,9 @@ const createServer = (): McpServer => {
         if (sectionOperation !== 'delete' && markdown === undefined) {
           throw new Error(`${sectionOperation} under a heading needs markdown. Nothing changed.`);
         }
+        if (title !== undefined || icon !== undefined) {
+          throw new Error('Change the title or icon in a separate update_page call without heading. Nothing changed.');
+        }
         const { page, ...result } = await client.editSection({
           pageId,
           heading,
@@ -738,11 +741,7 @@ const createServer = (): McpServer => {
           markdown,
           expectedUpdatedAt,
         });
-        const renamed =
-          title === undefined && icon === undefined
-            ? page
-            : await client.updatePage({ pageId, title, icon, operation: 'replace' });
-        return toJson({ ...summarizePage(client, renamed), ...result });
+        return toJson({ ...summarizePage(client, page), ...result });
       }),
   );
 
@@ -1012,11 +1011,16 @@ const createServer = (): McpServer => {
     ({ commentId, text, resolved }) =>
       runTool(async (client) => {
         if (text === undefined && resolved === undefined) {
-          throw new Error('Provide text, resolved or both. Nothing changed.');
+          throw new Error('Provide text or resolved. Nothing changed.');
         }
-        const edited = text === undefined ? {} : await client.editComment(commentId, text);
-        const resolution = resolved === undefined ? {} : await client.resolveComment(commentId, resolved);
-        return toJson({ ...edited, ...resolution });
+        if (text !== undefined && resolved !== undefined) {
+          throw new Error('Change the text and resolve the thread in separate calls. Nothing changed.');
+        }
+        return toJson(
+          text === undefined
+            ? await client.resolveComment(commentId, resolved ?? true)
+            : await client.editComment(commentId, text),
+        );
       }),
   );
 

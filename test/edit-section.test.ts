@@ -246,14 +246,18 @@ test('unsupported Markdown, a stale read and mismatched arguments are refused be
   assert.deepEqual(docmost.writes(), []);
 });
 
-test('delete needs a heading, and a section edit can rename the page in the same call', async (t) => {
+test('delete needs a heading, and a section edit with a title or icon is refused before anything changes', async (t) => {
   const { docmost, edit } = await harness(t, 'saved');
   const deleteWithout = await edit({ operation: 'delete' });
   assert.equal(deleteWithout.text, 'delete removes one section, so it needs heading. Nothing changed.');
 
-  const { summary } = await edit({ heading: 'Usage', operation: 'append', markdown: 'More.', title: 'Guide' });
-  assert.equal(summary?.title, 'Guide');
-  assert.equal(summary?.blocksAdded, 1);
-  assert.equal(docmost.page('p1')?.title, 'Guide');
-  assert.equal(docmost.writes().length, 2);
+  for (const rename of [{ title: 'Guide' }, { icon: '📘' }]) {
+    const result = await edit({ heading: 'Usage', operation: 'append', markdown: 'More.', ...rename });
+    assert.equal(
+      result.text,
+      'Change the title or icon in a separate update_page call without heading. Nothing changed.',
+    );
+  }
+  assert.deepEqual(docmost.writes(), []);
+  assert.equal(docmost.page('p1')?.title, 'Page p1');
 });

@@ -44,15 +44,21 @@ test('a value that is not a timestamp is refused before any request', async (t) 
   assert.equal(docmost.requests.length, 0);
 });
 
-test('an append ignores expectedUpdatedAt', async (t) => {
+test('an append or a title change with an old expectedUpdatedAt is refused too, and goes through without one', async (t) => {
   const { docmost, server } = await startHarness(t, [page()]);
 
-  const result = await server.call('update_page', {
-    pageId: 'p1',
-    markdown: 'more',
-    operation: 'append',
-    expectedUpdatedAt: '2026-11-25T09:00:00.000Z',
-  });
+  for (const change of [{ markdown: 'more', operation: 'append' }, { title: 'Renamed' }]) {
+    const result = await server.call('update_page', {
+      pageId: 'p1',
+      ...change,
+      expectedUpdatedAt: '2026-11-25T09:00:00.000Z',
+    });
+    assert.equal(result.isError, true);
+    assert.match(result.text, new RegExp(`Page changed at ${START_TIME} \\(you read 2026-11-25T09:00:00.000Z\\)`));
+  }
+  assert.equal(docmost.writes().length, 0);
+
+  const result = await server.call('update_page', { pageId: 'p1', markdown: 'more', operation: 'append' });
   assert.equal(result.isError, false);
   assert.equal(docmost.page('p1')?.markdown, 'original body\n\nmore');
 });

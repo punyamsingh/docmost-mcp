@@ -1926,17 +1926,20 @@ export const createDocmostClient = (config: DocmostConfig) => {
   };
 
   const updatePage = async (input: UpdatePageInput): Promise<DocmostPage> => {
-    if (input.markdown !== undefined && input.operation === 'replace') {
-      const expectedTime = parseExpectedUpdatedAt(input.expectedUpdatedAt);
+    const expectedTime = parseExpectedUpdatedAt(input.expectedUpdatedAt);
+    const isReplace = input.markdown !== undefined && input.operation === 'replace';
+    if (isReplace || expectedTime !== undefined) {
       const currentPage = await post('/pages/info', { pageId: normalizePageReference(input.pageId) }, editorPageSchema);
       refuseStaleWrite(currentPage, input.expectedUpdatedAt, expectedTime);
-      refuseLossyRewrite(currentPage);
-      const attempt = await openLive(currentPage.id);
-      if ('live' in attempt) {
-        try {
-          refuseUnsavedTyping(attempt.live, currentPage);
-        } finally {
-          attempt.live.close();
+      if (isReplace) {
+        refuseLossyRewrite(currentPage);
+        const attempt = await openLive(currentPage.id);
+        if ('live' in attempt) {
+          try {
+            refuseUnsavedTyping(attempt.live, currentPage);
+          } finally {
+            attempt.live.close();
+          }
         }
       }
     }

@@ -296,7 +296,11 @@ test('a reply on another page, a reply with a quote, and an empty comment update
     await server.call('add_comment', { pageId: 'p1', parentCommentId: 'c1', text: 'Hi', quote: 'launch' }),
     /takes no quote/,
   );
-  refusal(await server.call('update_comment', { commentId: 'c1' }), /Provide text, resolved or both/);
+  refusal(await server.call('update_comment', { commentId: 'c1' }), /Provide text or resolved/);
+  refusal(
+    await server.call('update_comment', { commentId: 'r2', text: 'Edited.', resolved: true }),
+    /Change the text and resolve the thread in separate calls\. Nothing changed\./,
+  );
   assert.deepEqual(docmost.commentWrites(), []);
 });
 
