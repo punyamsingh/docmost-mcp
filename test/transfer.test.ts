@@ -40,7 +40,7 @@ test('exports a page with its subpages as a .zip to a new path', async (t) => {
   const { docmost, server } = await startHarness(t, treePages);
   const outputPath = join(await tempDir(), 'out', 'runbook.zip');
 
-  const result = await server.call('export_page', {
+  const result = await server.call('export_pages', {
     pageId: 'Sp1',
     format: 'markdown',
     includeChildren: true,
@@ -67,7 +67,7 @@ test('names a single-page export after Docmost when outputPath is a folder', asy
   const { server } = await startHarness(t, treePages);
   const folder = await tempDir();
 
-  const result = await server.call('export_page', { pageId: 'p2', format: 'html', outputPath: folder });
+  const result = await server.call('export_pages', { pageId: 'p2', format: 'html', outputPath: folder });
   assert.equal(result.isError, false, result.text);
   const exported = exportResultSchema.parse(JSON.parse(result.text));
   assert.equal(exported.path, join(folder, 'Setup.html'));
@@ -81,19 +81,19 @@ test('refuses to replace an existing file unless overwrite is set', async (t) =>
   const outputPath = join(folder, 'runbook.md');
   await writeFile(outputPath, 'keep me');
 
-  const refused = await server.call('export_page', { pageId: 'p1', format: 'markdown', outputPath });
+  const refused = await server.call('export_pages', { pageId: 'p1', format: 'markdown', outputPath });
   assert.equal(refused.isError, true);
   assert.match(refused.text, /already exists; pass overwrite: true/);
   assert.equal(await readFile(outputPath, 'utf8'), 'keep me');
   assert.equal(docmost.requests.filter((entry) => entry.endpoint === '/pages/export').length, 0);
 
   await writeFile(join(folder, 'Setup.md'), 'keep me too');
-  const named = await server.call('export_page', { pageId: 'p2', format: 'markdown', outputPath: folder });
+  const named = await server.call('export_pages', { pageId: 'p2', format: 'markdown', outputPath: folder });
   assert.equal(named.isError, true);
   assert.match(named.text, /Setup\.md already exists/);
   assert.equal(await readFile(join(folder, 'Setup.md'), 'utf8'), 'keep me too');
 
-  const replaced = await server.call('export_page', { pageId: 'p1', format: 'markdown', outputPath, overwrite: true });
+  const replaced = await server.call('export_pages', { pageId: 'p1', format: 'markdown', outputPath, overwrite: true });
   assert.equal(replaced.isError, false, replaced.text);
   assert.equal(await readFile(outputPath, 'utf8'), '# Runbook\n\nTop.');
 });
@@ -102,17 +102,35 @@ test('exports a space as a .zip only for a space admin', async (t) => {
   const { docmost, server } = await startHarness(t, treePages);
   const folder = await tempDir();
 
-  const refused = await server.call('export_space', { spaceId: SPACE_ID, format: 'markdown', outputPath: folder });
+  const refused = await server.call('export_pages', { spaceId: SPACE_ID, format: 'markdown', outputPath: folder });
   assert.equal(refused.isError, true);
   assert.match(refused.text, /needs space admin rights.*Forbidden.*Nothing was written/);
   assert.deepEqual(await readdir(folder), []);
 
   docmost.makeSpaceAdmin();
-  const result = await server.call('export_space', { spaceId: SPACE_ID, format: 'markdown', outputPath: folder });
+  const result = await server.call('export_pages', { spaceId: SPACE_ID, format: 'markdown', outputPath: folder });
   assert.equal(result.isError, false, result.text);
   const exported = exportResultSchema.parse(JSON.parse(result.text));
   assert.equal(exported.path, join(folder, 'General.zip'));
   assert.deepEqual(zipNames(await readFile(exported.path)), ['Runbook.md', 'Runbook/Setup.md']);
+});
+
+test('export_pages takes a page or a space, not both or neither, and no includeChildren for a space', async (t) => {
+  const { server } = await startHarness(t, treePages);
+  const outputPath = await tempDir();
+
+  for (const args of [{}, { pageId: 'p1', spaceId: SPACE_ID }]) {
+    const result = await server.call('export_pages', { ...args, format: 'markdown', outputPath });
+    assert.equal(result.text, 'Give pageId to export a page or spaceId to export a space, not both or neither.');
+  }
+  const withChildren = await server.call('export_pages', {
+    spaceId: SPACE_ID,
+    format: 'markdown',
+    includeChildren: true,
+    outputPath,
+  });
+  assert.equal(withChildren.text, 'A space export always includes every page; drop includeChildren.');
+  assert.deepEqual(await readdir(outputPath), []);
 });
 
 test('imports one .md file under parentPageId', async (t) => {

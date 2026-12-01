@@ -30,7 +30,7 @@ const harness = async (t: TestContext, mode: Mode, page: FakePage) => {
     docmost.setCollabMode('notFound');
   }
   const edit = async (args: Record<string, unknown>) => {
-    const result = await server.call('edit_page', { pageId: page.id, ...args });
+    const result = await server.call('replace_page_text', { pageId: page.id, ...args });
     docmost.saveLive(page.id);
     return {
       isError: result.isError,

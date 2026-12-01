@@ -31,7 +31,7 @@ const harness = async (t: TestContext, mode: Mode, json: EditorNode = guide()) =
     docmost.setCollabMode('notFound');
   }
   const edit = async (args: Record<string, unknown>) => {
-    const result = await server.call('edit_section', { pageId: 'p1', ...args });
+    const result = await server.call('update_page', { pageId: 'p1', ...args });
     docmost.saveLive('p1');
     return { ...result, summary: result.isError ? undefined : JSON.parse(result.text) };
   };
@@ -229,7 +229,7 @@ test('unsupported Markdown, a stale read and mismatched arguments are refused be
     assert.equal(result.isError, true, construct);
     assert.equal(
       result.text,
-      `Refused: edit_section can't write ${construct}; use edit_page or update_page for that content. Nothing changed.`,
+      `Refused: a section edit can't write ${construct}; use replace_page_text, or update_page without heading, for that content. Nothing changed.`,
     );
   }
   const stale = await edit({
@@ -242,6 +242,22 @@ test('unsupported Markdown, a stale read and mismatched arguments are refused be
   const deleteWithMarkdown = await edit({ heading: 'Setup', operation: 'delete', markdown: 'x' });
   assert.equal(deleteWithMarkdown.text, 'delete takes no markdown. Nothing changed.');
   const replaceWithout = await edit({ heading: 'Setup', operation: 'replace' });
-  assert.equal(replaceWithout.text, 'replace needs markdown. Nothing changed.');
+  assert.equal(replaceWithout.text, 'replace under a heading needs markdown. Nothing changed.');
   assert.deepEqual(docmost.writes(), []);
+});
+
+test('delete needs a heading, and a section edit with a title or icon is refused before anything changes', async (t) => {
+  const { docmost, edit } = await harness(t, 'saved');
+  const deleteWithout = await edit({ operation: 'delete' });
+  assert.equal(deleteWithout.text, 'delete removes one section, so it needs heading. Nothing changed.');
+
+  for (const rename of [{ title: 'Guide' }, { icon: '📘' }]) {
+    const result = await edit({ heading: 'Usage', operation: 'append', markdown: 'More.', ...rename });
+    assert.equal(
+      result.text,
+      'Change the title or icon in a separate update_page call without heading. Nothing changed.',
+    );
+  }
+  assert.deepEqual(docmost.writes(), []);
+  assert.equal(docmost.page('p1')?.title, 'Page p1');
 });

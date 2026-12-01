@@ -5,7 +5,7 @@ import { startHarness } from './helpers.ts';
 
 const editPage = async (t: Parameters<typeof startHarness>[0], page: FakePage, args: Record<string, unknown>) => {
   const { docmost, server } = await startHarness(t, [page]);
-  const result = await server.call('edit_page', { pageId: page.id, ...args });
+  const result = await server.call('replace_page_text', { pageId: page.id, ...args });
   return { result, written: docmost.writes().map((write) => write.body) };
 };
 
@@ -156,7 +156,7 @@ test('the guard re-reads the editor data just before a Markdown rewrite', async 
       stored.json = doc(paragraph(commented));
     }
   });
-  const result = await server.call('edit_page', { pageId: 'p1', oldText: 'anchor', newText: '**anchor**' });
+  const result = await server.call('replace_page_text', { pageId: 'p1', oldText: 'anchor', newText: '**anchor**' });
   assert.equal(result.isError, true);
   assert.match(result.text, /cannot carry \(comment\)/);
   assert.deepEqual(docmost.writes(), []);

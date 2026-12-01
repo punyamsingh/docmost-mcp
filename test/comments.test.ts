@@ -274,32 +274,51 @@ test('a bare @ or an email address stays plain text', async (t) => {
   assert.equal(docmost.requests.filter((entry) => entry.endpoint === '/search/suggest').length, 0);
 });
 
-test('reply_to_comment replies under a top-level comment', async (t) => {
+test('add_comment with parentCommentId replies under a top-level comment', async (t) => {
   const { docmost, server } = await startHarness(t, [launchPage()], {
     comments: [makeComment({ id: 'c1', pageId: 'p1' })],
   });
 
-  const result = resultOf(await server.call('reply_to_comment', { commentId: 'c1', text: 'Agreed.' }));
+  const result = resultOf(await server.call('add_comment', { pageId: 'p1', parentCommentId: 'c1', text: 'Agreed.' }));
   assert.equal(result.threadId, 'c1');
   assert.equal(result.note, undefined);
   assert.equal(docmost.comments().find((comment) => comment.id === result.id)?.parentCommentId, 'c1');
 });
 
-test('reply_to_comment on a reply posts into the same thread and says so', async (t) => {
+test('a reply on another page, a reply with a quote, and an empty comment update are refused', async (t) => {
+  const { docmost, server } = await startHarness(t, [launchPage(), makePage({ id: 'p2' })], { comments: thread() });
+
+  refusal(
+    await server.call('add_comment', { pageId: 'p2', parentCommentId: 'c1', text: 'Hi' }),
+    /Comment c1 is on another page, not p2\. Nothing was posted\./,
+  );
+  refusal(
+    await server.call('add_comment', { pageId: 'p1', parentCommentId: 'c1', text: 'Hi', quote: 'launch' }),
+    /takes no quote/,
+  );
+  refusal(await server.call('update_comment', { commentId: 'c1' }), /Provide text or resolved/);
+  refusal(
+    await server.call('update_comment', { commentId: 'r2', text: 'Edited.', resolved: true }),
+    /Change the text and resolve the thread in separate calls\. Nothing changed\./,
+  );
+  assert.deepEqual(docmost.commentWrites(), []);
+});
+
+test('add_comment with parentCommentId on a reply posts into the same thread and says so', async (t) => {
   const { docmost, server } = await startHarness(t, [launchPage()], { comments: thread() });
 
-  const result = resultOf(await server.call('reply_to_comment', { commentId: 'r1', text: 'Agreed.' }));
+  const result = resultOf(await server.call('add_comment', { pageId: 'p1', parentCommentId: 'r1', text: 'Agreed.' }));
   assert.equal(result.threadId, 'c1');
   assert.match(result.note, /Posted in thread c1/);
   assert.equal(docmost.comments().find((comment) => comment.id === result.id)?.parentCommentId, 'c1');
 });
 
-test('resolve_comment resolves and reopens a thread, and its highlight follows', async (t) => {
+test('update_comment with resolved resolves and reopens a thread, and its highlight follows', async (t) => {
   const page = launchPage(paragraph(text('The launch is '), text('on Monday', [commentMark('c1')]), text('.')));
   const { docmost, server } = await startHarness(t, [page], { comments: thread() });
   await openTestEditor(t, docmost, 'p1');
 
-  assert.deepEqual(resultOf(await server.call('resolve_comment', { commentId: 'c1' })), {
+  assert.deepEqual(resultOf(await server.call('update_comment', { commentId: 'c1', resolved: true })), {
     id: 'c1',
     resolved: true,
     highlightUpdated: true,
@@ -310,7 +329,7 @@ test('resolve_comment resolves and reopens a thread, and its highlight follows',
     doc(paragraph(text('The launch is '), text('on Monday', [commentMark('c1', true)]), text('.'))),
   );
 
-  assert.deepEqual(resultOf(await server.call('resolve_comment', { commentId: 'c1', resolved: false })), {
+  assert.deepEqual(resultOf(await server.call('update_comment', { commentId: 'c1', resolved: false })), {
     id: 'c1',
     resolved: false,
     highlightUpdated: true,
@@ -319,70 +338,79 @@ test('resolve_comment resolves and reopens a thread, and its highlight follows',
   assert.deepEqual(docmost.liveJson('p1'), page.json);
 });
 
-test("resolve_comment sets the highlight's resolved flag itself when Docmost leaves it, as 0.95 does", async (t) => {
+test("update_comment with resolved sets the highlight's resolved flag itself when Docmost leaves it, as 0.95 does", async (t) => {
   const page = launchPage(paragraph(text('The launch is '), text('on Monday', [commentMark('c1')]), text('.')));
   const { docmost, server } = await startHarness(t, [page], { comments: thread() });
   docmost.setResolveMode('leavesHighlight');
   await openTestEditor(t, docmost, 'p1');
 
-  assert.equal(resultOf(await server.call('resolve_comment', { commentId: 'c1' })).highlightUpdated, true);
+  assert.equal(
+    resultOf(await server.call('update_comment', { commentId: 'c1', resolved: true })).highlightUpdated,
+    true,
+  );
   assert.deepEqual(
     docmost.liveJson('p1'),
     doc(paragraph(text('The launch is '), text('on Monday', [commentMark('c1', true)]), text('.'))),
   );
 
   assert.equal(
-    resultOf(await server.call('resolve_comment', { commentId: 'c1', resolved: false })).highlightUpdated,
+    resultOf(await server.call('update_comment', { commentId: 'c1', resolved: false })).highlightUpdated,
     true,
   );
   assert.deepEqual(docmost.liveJson('p1'), page.json);
 });
 
-test('resolve_comment reports a highlight it cannot update for an account that can only view the page', async (t) => {
+test('update_comment with resolved reports a highlight it cannot update for an account that can only view the page', async (t) => {
   const page = launchPage(paragraph(text('The launch is '), text('on Monday', [commentMark('c1')]), text('.')));
   const { docmost, server } = await startHarness(t, [page], { comments: thread() });
   docmost.setResolveMode('leavesHighlight');
   docmost.setCollabMode('readOnly');
 
-  const result = resultOf(await server.call('resolve_comment', { commentId: 'c1' }));
+  const result = resultOf(await server.call('update_comment', { commentId: 'c1', resolved: true }));
   assert.equal(result.resolved, true);
   assert.equal(result.highlightUpdated, false);
   assert.match(result.highlightLeft, /can only view the page/);
 });
 
-test('resolve_comment on an instance without the licence is refused plainly', async (t) => {
+test('update_comment with resolved on an instance without the licence is refused plainly', async (t) => {
   const { docmost, server } = await startHarness(t, [launchPage()], { comments: thread() });
   docmost.setResolveMode('unlicensed');
 
   refusal(
-    await server.call('resolve_comment', { commentId: 'c1' }),
+    await server.call('update_comment', { commentId: 'c1', resolved: true }),
     /only resolves comment threads with an Enterprise licence \(Docmost 0\.98 and newer don.t need one\), so the thread stays open\. Nothing changed\./,
   );
   assert.equal(docmost.comments().find((comment) => comment.id === 'c1')?.resolvedAt, null);
 });
 
-test('resolve_comment on a reply is refused and names the thread', async (t) => {
+test('update_comment with resolved on a reply is refused and names the thread', async (t) => {
   const { docmost, server } = await startHarness(t, [launchPage()], { comments: thread() });
 
-  refusal(await server.call('resolve_comment', { commentId: 'r1' }), /resolve the thread's top comment c1 instead/);
+  refusal(
+    await server.call('update_comment', { commentId: 'r1', resolved: true }),
+    /resolve the thread's top comment c1 instead/,
+  );
   assert.deepEqual(docmost.commentWrites(), []);
 });
 
-test("edit_comment replaces the account's own comment text, with a mention", async (t) => {
+test("update_comment with text replaces the account's own comment text, with a mention", async (t) => {
   const { server } = await startHarness(t, [launchPage()], { comments: thread(), members: [PRIYA] });
 
-  assert.deepEqual(resultOf(await server.call('edit_comment', { commentId: 'r2', text: 'Thanks @[Priya Sharma].' })), {
-    id: 'r2',
-    threadId: 'c1',
-  });
+  assert.deepEqual(
+    resultOf(await server.call('update_comment', { commentId: 'r2', text: 'Thanks @[Priya Sharma].' })),
+    {
+      id: 'r2',
+      threadId: 'c1',
+    },
+  );
   const { threads } = resultOf(await server.call('list_comments', { pageId: 'p1' }));
   assert.equal(threads[0].replies[1].text, 'Thanks @Priya Sharma.');
 });
 
-test("edit_comment on someone else's comment is refused", async (t) => {
+test("update_comment with text on someone else's comment is refused", async (t) => {
   const { docmost, server } = await startHarness(t, [launchPage()], { comments: thread(), members: [PRIYA] });
 
-  refusal(await server.call('edit_comment', { commentId: 'r1', text: 'Changed.' }), /only edit your own comments/);
+  refusal(await server.call('update_comment', { commentId: 'r1', text: 'Changed.' }), /only edit your own comments/);
   assert.deepEqual(docmost.comments().find((comment) => comment.id === 'r1')?.content, commentBody('Yes.'));
 });
 
@@ -466,6 +494,9 @@ test("delete_comment on someone else's comment is refused when not a space admin
 test('an unknown comment or page is refused with Docmost’s reason', async (t) => {
   const { server } = await startHarness(t, [launchPage()]);
 
-  refusal(await server.call('reply_to_comment', { commentId: 'missing', text: 'Hi' }), /Comment not found/);
+  refusal(
+    await server.call('add_comment', { pageId: 'p1', parentCommentId: 'missing', text: 'Hi' }),
+    /Comment not found/,
+  );
   refusal(await server.call('list_comments', { pageId: 'missing' }), /Page not found/);
 });

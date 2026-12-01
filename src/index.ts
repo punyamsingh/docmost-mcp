@@ -8,6 +8,7 @@ import {
   createDocmostClient,
   MAX_LIST_ITEMS,
   normalizeHeading,
+  normalizePageReference,
   type DocmostClient,
   type DocmostLinkedPage,
   type DocmostPage,
@@ -197,7 +198,45 @@ const exportAnnotations = {
   openWorldHint: true,
 };
 
-const exportTools = new Set(['export_page', 'export_space']);
+const readCurrentPage = async (client: DocmostClient, pageId: string) => {
+  const page = await client.getPage(pageId);
+  const [labels, path] = await Promise.all([
+    client.listPageLabels(page.id).then(
+      (names) => ({ labels: names }),
+      (error: unknown) => ({ labelsError: error instanceof Error ? error.message : String(error) }),
+    ),
+    client.getBreadcrumbs(page.id).then(
+      (ancestors) => ({
+        path: ancestors
+          .filter((ancestor) => ancestor.id !== page.id)
+          .map((ancestor) => ({ id: ancestor.id, title: ancestor.title ?? null })),
+      }),
+      (error: unknown) => ({ pathError: error instanceof Error ? error.message : String(error) }),
+    ),
+  ]);
+  return { markdown: page.markdown, details: { ...summarizePage(client, page), ...labels, ...path } };
+};
+
+const readRevision = async (client: DocmostClient, pageId: string, historyId: string) => {
+  const revision = await client.getPageRevision(historyId);
+  const pageReference = normalizePageReference(pageId);
+  if (pageReference !== revision.pageId && pageReference !== revision.slugId) {
+    throw new Error(`Revision ${revision.id} belongs to another page, not ${pageId}.`);
+  }
+  return {
+    markdown: revision.markdown,
+    details: {
+      historyId: revision.id,
+      pageId: revision.pageId,
+      title: revision.title ?? null,
+      author: revision.lastUpdatedBy?.name ?? null,
+      createdAt: revision.createdAt,
+      url: revision.slugId ? client.pageUrl(revision.slugId) : null,
+    },
+  };
+};
+
+const exportTools = new Set(['export_pages']);
 
 const createServer = (): McpServer => {
   const server = new McpServer(
@@ -205,7 +244,7 @@ const createServer = (): McpServer => {
     {
       instructions: readOnly
         ? 'Read-only Docmost wiki access: the tools that change Docmost are turned off. Every page argument accepts a page id, slug id or page URL.'
-        : 'Docmost wiki access. Every page argument accepts a page id, slug id or page URL. Read a page with get_page before changing it. For small changes use edit_page with text copied exactly from get_page output. To rewrite, add to or remove the part of a page under one heading, use edit_section. For whole-body rewrites use update_page with operation replace and pass the updatedAt from your read as expectedUpdatedAt. To undo changes, find the revision with list_page_history and restore it with restore_page_revision. Markdown bodies must not repeat the page title as a leading # heading. To comment on a sentence, pass add_comment a quote copied from get_page.',
+        : 'Docmost wiki access. Every page argument accepts a page id, slug id or page URL. Read a page with get_page before changing it. For small changes use replace_page_text with text copied exactly from get_page output. To rewrite, add to or remove the part of a page under one heading, use update_page with heading. For whole-body rewrites use update_page with operation replace and pass the updatedAt from your read as expectedUpdatedAt. To undo changes, find the revision with list_page_history and pass its historyId to restore_page. Markdown bodies must not repeat the page title as a leading # heading. To comment on a sentence, pass add_comment a quote copied from get_page.',
     },
   );
   if (readOnly) {
@@ -278,17 +317,41 @@ const createServer = (): McpServer => {
     'list_pages',
     {
       title: 'List Docmost pages',
-      description: 'Lists the top-level pages of a space, or the direct children of a page when parentPageId is given.',
+      description:
+        'Lists the top-level pages of a space or the direct children of a page, or the most recently updated pages, newest first, across spaces or within one when recent is set or neither spaceId nor parentPageId is given.',
       inputSchema: {
         spaceId: z.string().optional().describe('Space id from list_spaces; lists the root pages of that space.'),
         parentPageId: pageReferenceSchema.optional().describe('Lists the direct children of this page instead.'),
+        recent: z
+          .boolean()
+          .optional()
+          .describe('List recently updated pages instead, within spaceId when it is given; defaults to false.'),
+        limit: listLimitSchema.describe('Maximum recent pages to return; defaults to 20.'),
+        cursor: cursorSchema.describe('nextCursor from the previous recent list, to fetch the next pages.'),
       },
       annotations: readOnlyAnnotations,
     },
-    ({ spaceId, parentPageId }) =>
+    ({ spaceId, parentPageId, recent, limit, cursor }) =>
       runTool(async (client) => {
-        if (!spaceId && !parentPageId) {
-          throw new Error('Provide spaceId or parentPageId.');
+        if (recent && parentPageId) {
+          throw new Error('recent lists pages across a space, not under a parent; drop parentPageId or recent.');
+        }
+        if (recent || (!spaceId && !parentPageId)) {
+          const { items, nextCursor } = await client.listRecentPages(spaceId, limit ?? 20, cursor);
+          return toJson({
+            pages: items.map((page) => ({
+              id: page.id,
+              slugId: page.slugId,
+              title: page.title ?? null,
+              spaceId: page.spaceId,
+              space: page.space?.name ?? null,
+              parentPageId: page.parentPageId ?? null,
+              updatedAt: page.updatedAt ?? null,
+              lastUpdatedBy: page.lastUpdatedBy?.name ?? null,
+              url: client.pageUrl(page.slugId),
+            })),
+            nextCursor,
+          });
         }
         const { items, complete } = await client.listChildPages(
           parentPageId ? { parentPageId } : { spaceId: spaceId ?? '' },
@@ -354,9 +417,16 @@ const createServer = (): McpServer => {
     {
       title: 'Read a Docmost page',
       description:
-        "Returns a window of a page as Markdown along with its id, space, parent, URL, labels and line counts, or just one heading's section, or only the page's headings with their line numbers.",
+        "Returns a window of a page, or of one saved revision of it, as Markdown along with its id, URL, labels, path from the space root and line counts, or just one heading's section, or only the headings with their line numbers.",
       inputSchema: {
         pageId: pageReferenceSchema,
+        historyId: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            "Revision id from list_page_history; reads that saved revision instead of the page's current body.",
+          ),
         offset: z
           .number()
           .int()
@@ -384,45 +454,41 @@ const createServer = (): McpServer => {
       },
       annotations: readOnlyAnnotations,
     },
-    ({ pageId, offset, limit, section, outline }) =>
+    ({ pageId, historyId, offset, limit, section, outline }) =>
       runTool(async (client) => {
         if (outline && section !== undefined) {
           throw new Error('Pass outline or section, not both.');
         }
-        const page = await client.getPage(pageId);
-        const labels = await client.listPageLabels(page.id).then(
-          (names) => ({ labels: names }),
-          (error: unknown) => ({ labelsError: error instanceof Error ? error.message : String(error) }),
-        );
-        const totalLines = splitLines(page.markdown).length;
+        const { markdown, details } =
+          historyId === undefined
+            ? await readCurrentPage(client, pageId)
+            : await readRevision(client, pageId, historyId);
+        const totalLines = splitLines(markdown).length;
         if (outline) {
-          return toJson({ ...summarizePage(client, page), ...labels, totalLines, outline: outlineOf(page.markdown) });
+          return toJson({ ...details, totalLines, outline: outlineOf(markdown) });
         }
-        const range = section === undefined ? undefined : findSection(outlineOf(page.markdown), section, totalLines);
+        const range = section === undefined ? undefined : findSection(outlineOf(markdown), section, totalLines);
         if (range !== undefined && offset !== undefined && (offset < range.line || offset > range.lastLine)) {
           throw new Error(
             `offset ${offset} is outside the section "${range.heading}", lines ${range.line}–${range.lastLine}.`,
           );
         }
-        const window = sliceLines(
-          page.markdown,
-          offset ?? range?.line ?? 1,
-          limit ?? DEFAULT_LINE_LIMIT,
-          range?.lastLine,
-        );
+        const window = sliceLines(markdown, offset ?? range?.line ?? 1, limit ?? DEFAULT_LINE_LIMIT, range?.lastLine);
         const header = toJson({
-          ...summarizePage(client, page),
-          ...labels,
+          ...details,
           ...(range === undefined
             ? {}
             : { section: { heading: range.heading, firstLine: range.line, lastLine: range.lastLine } }),
           totalLines: window.totalLines,
           nextOffset: window.nextOffset,
         });
+        const sameArguments = [historyId === undefined ? '' : 'historyId', range === undefined ? '' : 'section']
+          .filter((name) => name !== '')
+          .join(' and ');
         const continuation =
           window.nextOffset === null
             ? ''
-            : `\n\n[lines ${window.firstLine}–${window.lastLine} of ${window.totalLines}; call get_page with ${range === undefined ? '' : 'the same section and '}offset ${window.nextOffset} for more]`;
+            : `\n\n[lines ${window.firstLine}–${window.lastLine} of ${window.totalLines}; call get_page with ${sameArguments === '' ? '' : `the same ${sameArguments} and `}offset ${window.nextOffset} for more]`;
         return `${header}\n\n---\n\n${window.body}${continuation}`;
       }),
   );
@@ -450,134 +516,6 @@ const createServer = (): McpServer => {
             createdAt: revision.createdAt,
           })),
           nextCursor,
-        });
-      }),
-  );
-
-  server.registerTool(
-    'get_page_revision',
-    {
-      title: 'Read a Docmost page revision',
-      description:
-        'Returns a window of one saved revision of a page as Markdown along with its title, author, time and line counts.',
-      inputSchema: {
-        historyId: z.string().min(1).describe('Revision id from list_page_history.'),
-        offset: z.number().int().min(1).optional().describe('First line to return, starting at 1; defaults to 1.'),
-        limit: z
-          .number()
-          .int()
-          .min(1)
-          .max(2000)
-          .optional()
-          .describe(`Number of lines to return; defaults to ${DEFAULT_LINE_LIMIT}.`),
-      },
-      annotations: readOnlyAnnotations,
-    },
-    ({ historyId, offset, limit }) =>
-      runTool(async (client) => {
-        const revision = await client.getPageRevision(historyId);
-        const window = sliceLines(revision.markdown, offset ?? 1, limit ?? DEFAULT_LINE_LIMIT);
-        const header = toJson({
-          historyId: revision.id,
-          pageId: revision.pageId,
-          title: revision.title ?? null,
-          author: revision.lastUpdatedBy?.name ?? null,
-          createdAt: revision.createdAt,
-          url: revision.slugId ? client.pageUrl(revision.slugId) : null,
-          totalLines: window.totalLines,
-          nextOffset: window.nextOffset,
-        });
-        const continuation =
-          window.nextOffset === null
-            ? ''
-            : `\n\n[lines ${window.firstLine}–${window.lastLine} of ${window.totalLines}; call get_page_revision with offset ${window.nextOffset} for more]`;
-        return `${header}\n\n---\n\n${window.body}${continuation}`;
-      }),
-  );
-
-  server.registerTool(
-    'restore_page_revision',
-    {
-      title: 'Restore a Docmost page revision',
-      description:
-        "Puts a saved revision back as a page's body and title, keeping diagrams, mentions and formatting, and is refused while an open editor holds unsaved typing.",
-      inputSchema: {
-        historyId: z.string().min(1).describe('Revision id from list_page_history.'),
-        expectedUpdatedAt: z
-          .string()
-          .optional()
-          .describe('updatedAt from your last get_page; the restore is refused if the page changed since.'),
-      },
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
-    },
-    ({ historyId, expectedUpdatedAt }) =>
-      runTool(async (client) => {
-        const { page, revision, ...result } = await client.restorePageRevision({ historyId, expectedUpdatedAt });
-        return toJson({
-          ...summarizePage(client, page),
-          restoredFrom: {
-            historyId: revision.id,
-            createdAt: revision.createdAt,
-            author: revision.lastUpdatedBy?.name ?? null,
-          },
-          ...result,
-        });
-      }),
-  );
-
-  server.registerTool(
-    'list_recent_pages',
-    {
-      title: 'List recent Docmost pages',
-      description:
-        'Lists the most recently updated pages across the spaces this account belongs to, or within one space, newest first.',
-      inputSchema: {
-        spaceId: z.string().optional().describe('Restrict the list to this space id.'),
-        limit: listLimitSchema,
-        cursor: cursorSchema,
-      },
-      annotations: readOnlyAnnotations,
-    },
-    ({ spaceId, limit, cursor }) =>
-      runTool(async (client) => {
-        const { items, nextCursor } = await client.listRecentPages(spaceId, limit ?? 20, cursor);
-        return toJson({
-          pages: items.map((page) => ({
-            id: page.id,
-            slugId: page.slugId,
-            title: page.title ?? null,
-            spaceId: page.spaceId,
-            space: page.space?.name ?? null,
-            parentPageId: page.parentPageId ?? null,
-            updatedAt: page.updatedAt ?? null,
-            lastUpdatedBy: page.lastUpdatedBy?.name ?? null,
-            url: client.pageUrl(page.slugId),
-          })),
-          nextCursor,
-        });
-      }),
-  );
-
-  server.registerTool(
-    'get_page_breadcrumbs',
-    {
-      title: 'Get Docmost page breadcrumbs',
-      description:
-        'Returns the path from the space root down to a page, listing each ancestor and then the page itself.',
-      inputSchema: { pageId: pageReferenceSchema },
-      annotations: readOnlyAnnotations,
-    },
-    ({ pageId }) =>
-      runTool(async (client) => {
-        const path = await client.getBreadcrumbs(pageId);
-        return toJson({
-          path: path.map((page) => ({
-            id: page.id,
-            slugId: page.slugId,
-            title: page.title ?? null,
-            hasChildren: page.hasChildren ?? false,
-            url: client.pageUrl(page.slugId),
-          })),
         });
       }),
   );
@@ -735,44 +673,82 @@ const createServer = (): McpServer => {
     {
       title: 'Update a Docmost page',
       description:
-        'Replaces, appends to or prepends to a page body in Markdown, and can rename it or change its icon; a replace is refused on pages holding content Markdown cannot carry, such as mentions or comments.',
+        'Writes Markdown to a page, replacing, appending to or prepending to the whole body or, with heading, only the part under that heading, which can also be deleted, and can rename the page or change its icon; a whole-body replace is refused on pages holding content Markdown cannot carry, such as mentions or comments.',
       inputSchema: {
         pageId: pageReferenceSchema,
-        markdown: z.string().min(1).optional().describe('New Markdown content; omit to change only the title or icon.'),
-        operation: z
-          .enum(['replace', 'append', 'prepend'])
+        markdown: z
+          .string()
+          .min(1)
           .optional()
-          .describe('How markdown is applied to the existing body; defaults to replace.'),
+          .describe(
+            'New Markdown content; omit to change only the title or icon. Under a heading it may hold headings, paragraphs, lists, task lists, code blocks, quotes and rules, with bold, italic, strikethrough, code and links.',
+          ),
+        operation: z
+          .enum(['replace', 'append', 'prepend', 'delete'])
+          .optional()
+          .describe(
+            'How markdown is applied; defaults to replace. With heading, replace swaps the content under it, prepend adds right under it, append adds after its subsections, and delete removes the heading with its content.',
+          ),
+        heading: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            "Apply the operation to this heading's section, down to the next heading of the same or a higher level, merging with anyone editing; text ignoring case and any leading #.",
+          ),
         title: z.string().min(1).optional().describe('New page title.'),
         icon: z.string().optional().describe('New emoji icon.'),
         expectedUpdatedAt: z
           .string()
           .optional()
-          .describe('updatedAt from your last get_page; a replace is refused if the page changed since.'),
+          .describe('updatedAt from your last get_page; the change is refused if the page changed since.'),
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    ({ pageId, markdown, operation, title, icon, expectedUpdatedAt }) =>
+    ({ pageId, markdown, operation, heading, title, icon, expectedUpdatedAt }) =>
       runTool(async (client) => {
-        if (markdown === undefined && title === undefined && icon === undefined) {
-          throw new Error('Provide at least one of markdown, title or icon.');
+        if (heading === undefined) {
+          if (operation === 'delete') {
+            throw new Error('delete removes one section, so it needs heading. Nothing changed.');
+          }
+          if (markdown === undefined && title === undefined && icon === undefined) {
+            throw new Error('Provide at least one of markdown, title or icon.');
+          }
+          const updatedPage = await client.updatePage({
+            pageId,
+            markdown,
+            operation: operation ?? 'replace',
+            title,
+            icon,
+            expectedUpdatedAt,
+          });
+          return toJson(summarizePage(client, updatedPage));
         }
-        const updatedPage = await client.updatePage({
+        const sectionOperation = operation ?? 'replace';
+        if (sectionOperation === 'delete' && markdown !== undefined) {
+          throw new Error('delete takes no markdown. Nothing changed.');
+        }
+        if (sectionOperation !== 'delete' && markdown === undefined) {
+          throw new Error(`${sectionOperation} under a heading needs markdown. Nothing changed.`);
+        }
+        if (title !== undefined || icon !== undefined) {
+          throw new Error('Change the title or icon in a separate update_page call without heading. Nothing changed.');
+        }
+        const { page, ...result } = await client.editSection({
           pageId,
+          heading,
+          operation: sectionOperation,
           markdown,
-          operation: operation ?? 'replace',
-          title,
-          icon,
           expectedUpdatedAt,
         });
-        return toJson(summarizePage(client, updatedPage));
+        return toJson({ ...summarizePage(client, page), ...result });
       }),
   );
 
   server.registerTool(
-    'edit_page',
+    'replace_page_text',
     {
-      title: 'Edit a Docmost page',
+      title: 'Replace text in a Docmost page',
       description:
         'Replaces an exact piece of text in a page, changing plain text in the live document so it merges with anyone editing and keeps comments, mentions and formatting, with Docmost saving it within 45 seconds, and rewriting the whole body from Markdown only when the change needs Markdown.',
       inputSchema: {
@@ -793,53 +769,6 @@ const createServer = (): McpServer => {
           oldText,
           newText,
           replaceAll: replaceAll ?? false,
-        });
-        return toJson({ ...summarizePage(client, page), ...result });
-      }),
-  );
-
-  server.registerTool(
-    'edit_section',
-    {
-      title: 'Edit a Docmost page section',
-      description:
-        'Replaces, appends to, prepends to or deletes the part of a page under one heading, down to the next heading of the same or a higher level, merging with anyone editing and leaving the rest of the page untouched.',
-      inputSchema: {
-        pageId: pageReferenceSchema,
-        heading: z.string().min(1).describe("The section's heading text, ignoring case and any leading #."),
-        operation: z
-          .enum(['replace', 'append', 'prepend', 'delete'])
-          .describe(
-            'replace swaps the content under the heading, append adds after it, prepend adds right under the heading, and delete removes the heading with its content.',
-          ),
-        markdown: z
-          .string()
-          .min(1)
-          .optional()
-          .describe(
-            'New content in Markdown, needed for every operation but delete: headings, paragraphs, lists, task lists, code blocks, quotes and rules, with bold, italic, strikethrough, code and links.',
-          ),
-        expectedUpdatedAt: z
-          .string()
-          .optional()
-          .describe('updatedAt from your last get_page; the edit is refused if the page changed since.'),
-      },
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-    },
-    ({ pageId, heading, operation, markdown, expectedUpdatedAt }) =>
-      runTool(async (client) => {
-        if (operation === 'delete' && markdown !== undefined) {
-          throw new Error('delete takes no markdown. Nothing changed.');
-        }
-        if (operation !== 'delete' && markdown === undefined) {
-          throw new Error(`${operation} needs markdown. Nothing changed.`);
-        }
-        const { page, ...result } = await client.editSection({
-          pageId,
-          heading,
-          operation,
-          markdown,
-          expectedUpdatedAt,
         });
         return toJson({ ...summarizePage(client, page), ...result });
       }),
@@ -897,18 +826,50 @@ const createServer = (): McpServer => {
     {
       title: 'Restore a Docmost page',
       description:
-        'Restores a page and its subpages from the trash to where they were, or to the space root when the old parent is still in the trash.',
-      inputSchema: { pageId: pageReferenceSchema },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+        "Restores a page and its subpages from the trash to where they were, or to the space root when the old parent is still in the trash, or with historyId puts that saved revision back as the page's body and title, keeping diagrams, mentions and formatting.",
+      inputSchema: {
+        pageId: pageReferenceSchema,
+        historyId: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            'Revision id from list_page_history to put back; refused while an open editor holds unsaved typing.',
+          ),
+        expectedUpdatedAt: z
+          .string()
+          .optional()
+          .describe('updatedAt from your last get_page; a revision restore is refused if the page changed since.'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    ({ pageId }) =>
+    ({ pageId, historyId, expectedUpdatedAt }) =>
       runTool(async (client) => {
-        const { page, movedToSpaceRoot } = await client.restorePage(pageId);
+        if (historyId === undefined) {
+          if (expectedUpdatedAt !== undefined) {
+            throw new Error('expectedUpdatedAt applies to a revision restore; pass historyId with it.');
+          }
+          const { page, movedToSpaceRoot } = await client.restorePage(pageId);
+          return toJson({
+            ...summarizePage(client, page),
+            ...(movedToSpaceRoot
+              ? { note: 'Restored to the space root because its parent page is still in the trash.' }
+              : {}),
+          });
+        }
+        const { page, revision, ...result } = await client.restorePageRevision({
+          pageId,
+          historyId,
+          expectedUpdatedAt,
+        });
         return toJson({
           ...summarizePage(client, page),
-          ...(movedToSpaceRoot
-            ? { note: 'Restored to the space root because its parent page is still in the trash.' }
-            : {}),
+          restoredFrom: {
+            historyId: revision.id,
+            createdAt: revision.createdAt,
+            author: revision.lastUpdatedBy?.name ?? null,
+          },
+          ...result,
         });
       }),
   );
@@ -992,7 +953,7 @@ const createServer = (): McpServer => {
     {
       title: 'Add a Docmost comment',
       description:
-        'Posts a comment on a page, attached to a quoted piece of text when quote is given, and notifies the people it mentions.',
+        "Posts a comment on a page, attached to a quoted piece of text when quote is given, or a reply in a comment's thread when parentCommentId is given, and notifies the people it mentions.",
       inputSchema: {
         pageId: pageReferenceSchema,
         text: commentTextSchema,
@@ -1003,11 +964,27 @@ const createServer = (): McpServer => {
           .describe(
             'Exact text to attach the comment to, copied from get_page; must appear once inside one paragraph or heading.',
           ),
+        parentCommentId: commentIdSchema
+          .optional()
+          .describe("Reply in this comment's thread; a reply's id posts under the thread's top comment."),
       },
       annotations: commentWriteAnnotations,
     },
-    ({ pageId, text, quote }) =>
+    ({ pageId, text, quote, parentCommentId }) =>
       runTool(async (client) => {
+        if (parentCommentId !== undefined) {
+          if (quote !== undefined) {
+            throw new Error('A reply belongs to its thread, so it takes no quote. Nothing was posted.');
+          }
+          const { reply, threadId, postedToThread } = await client.replyToComment(pageId, parentCommentId, text);
+          return toJson({
+            id: reply.id,
+            pageId: reply.pageId,
+            type: 'reply',
+            threadId,
+            ...(postedToThread ? { note: `Posted in thread ${threadId}, since replies are one level deep.` } : {}),
+          });
+        }
         const { comment, ...anchoring } = await client.addComment({ pageId, text, quote });
         return toJson({
           id: comment.id,
@@ -1019,33 +996,32 @@ const createServer = (): McpServer => {
   );
 
   server.registerTool(
-    'reply_to_comment',
+    'update_comment',
     {
-      title: 'Reply to a Docmost comment',
-      description: "Replies in a comment's thread, posting under the thread's top comment when given a reply's id.",
-      inputSchema: { commentId: commentIdSchema, text: commentTextSchema },
-      annotations: commentWriteAnnotations,
-    },
-    ({ commentId, text }) =>
-      runTool(async (client) => {
-        const { reply, threadId, postedToThread } = await client.replyToComment(commentId, text);
-        return toJson({
-          id: reply.id,
-          threadId,
-          ...(postedToThread ? { note: `Posted in thread ${threadId}, since replies are one level deep.` } : {}),
-        });
-      }),
-  );
-
-  server.registerTool(
-    'edit_comment',
-    {
-      title: 'Edit a Docmost comment',
-      description: "Replaces the text of one of this account's own comments.",
-      inputSchema: { commentId: commentIdSchema, text: commentTextSchema },
+      title: 'Update a Docmost comment',
+      description:
+        "Replaces the text of one of this account's own comments, or resolves or reopens a thread by its top comment's id, which Docmost before 0.98 allows only with an Enterprise licence.",
+      inputSchema: {
+        commentId: commentIdSchema,
+        text: commentTextSchema.optional(),
+        resolved: z.boolean().optional().describe('true resolves the thread and false reopens it.'),
+      },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
-    ({ commentId, text }) => runTool(async (client) => toJson(await client.editComment(commentId, text))),
+    ({ commentId, text, resolved }) =>
+      runTool(async (client) => {
+        if (text === undefined && resolved === undefined) {
+          throw new Error('Provide text or resolved. Nothing changed.');
+        }
+        if (text !== undefined && resolved !== undefined) {
+          throw new Error('Change the text and resolve the thread in separate calls. Nothing changed.');
+        }
+        return toJson(
+          text === undefined
+            ? await client.resolveComment(commentId, resolved ?? true)
+            : await client.editComment(commentId, text),
+        );
+      }),
   );
 
   server.registerTool(
@@ -1070,27 +1046,11 @@ const createServer = (): McpServer => {
   );
 
   server.registerTool(
-    'resolve_comment',
-    {
-      title: 'Resolve a Docmost comment thread',
-      description:
-        "Resolves or reopens a comment thread by its top comment's id, which Docmost before 0.98 allows only with an Enterprise licence.",
-      inputSchema: {
-        commentId: commentIdSchema,
-        resolved: z.boolean().optional().describe('false reopens the thread; defaults to true.'),
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    ({ commentId, resolved }) =>
-      runTool(async (client) => toJson(await client.resolveComment(commentId, resolved ?? true))),
-  );
-
-  server.registerTool(
     'upload_attachment',
     {
       title: 'Upload a file to a Docmost page',
       description:
-        'Uploads a local image or file of up to 50 MB to a page and returns its URL and a Markdown image or link to place in the page with edit_page or update_page.',
+        'Uploads a local image or file of up to 50 MB to a page and returns its URL and a Markdown image or link to place in the page with replace_page_text or update_page.',
       inputSchema: {
         pageId: pageReferenceSchema,
         filePath: z
@@ -1135,18 +1095,19 @@ const createServer = (): McpServer => {
   );
 
   server.registerTool(
-    'export_page',
+    'export_pages',
     {
-      title: 'Export a Docmost page to a file',
+      title: 'Export Docmost pages to a file',
       description:
-        'Saves a page as a Markdown or HTML file, or as a .zip when it includes subpages or attachments, to a path on the machine running this server and returns the path and size.',
+        'Saves a page as a Markdown or HTML file, or as a .zip when it includes subpages or attachments, or every page of a space as a .zip, which needs space admin rights, to a path on the machine running this server and returns the path and size.',
       inputSchema: {
-        pageId: pageReferenceSchema,
+        pageId: pageReferenceSchema.optional().describe('The page to export; give this or spaceId.'),
+        spaceId: z.string().min(1).optional().describe('Space id from list_spaces, to export the whole space.'),
         format: exportFormatSchema,
         includeChildren: z
           .boolean()
           .optional()
-          .describe('Include the subpages, which makes a .zip; defaults to false.'),
+          .describe("Include a page's subpages, which makes a .zip; defaults to false."),
         includeAttachments: z
           .boolean()
           .optional()
@@ -1156,31 +1117,28 @@ const createServer = (): McpServer => {
       },
       annotations: exportAnnotations,
     },
-    ({ pageId, format, includeChildren, includeAttachments, outputPath, overwrite }) =>
-      runTool(async (client) =>
-        toJson(await client.exportPage({ pageId, format, includeChildren, includeAttachments, outputPath, overwrite })),
-      ),
-  );
-
-  server.registerTool(
-    'export_space',
-    {
-      title: 'Export a Docmost space to a file',
-      description:
-        'Saves every page of a space as a .zip of Markdown or HTML files to a path on the machine running this server, which needs space admin rights, and returns the path and size.',
-      inputSchema: {
-        spaceId: z.string().min(1).describe('Space id from list_spaces.'),
-        format: exportFormatSchema,
-        includeAttachments: z.boolean().optional().describe('Include images and attached files; defaults to false.'),
-        outputPath: outputPathSchema,
-        overwrite: overwriteSchema,
-      },
-      annotations: exportAnnotations,
-    },
-    ({ spaceId, format, includeAttachments, outputPath, overwrite }) =>
-      runTool(async (client) =>
-        toJson(await client.exportSpace({ spaceId, format, includeAttachments, outputPath, overwrite })),
-      ),
+    ({ pageId, spaceId, format, includeChildren, includeAttachments, outputPath, overwrite }) =>
+      runTool(async (client) => {
+        if ((pageId === undefined) === (spaceId === undefined)) {
+          throw new Error('Give pageId to export a page or spaceId to export a space, not both or neither.');
+        }
+        if (spaceId !== undefined) {
+          if (includeChildren !== undefined) {
+            throw new Error('A space export always includes every page; drop includeChildren.');
+          }
+          return toJson(await client.exportSpace({ spaceId, format, includeAttachments, outputPath, overwrite }));
+        }
+        return toJson(
+          await client.exportPage({
+            pageId: pageId ?? '',
+            format,
+            includeChildren,
+            includeAttachments,
+            outputPath,
+            overwrite,
+          }),
+        );
+      }),
   );
 
   server.registerTool(

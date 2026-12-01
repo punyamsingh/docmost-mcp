@@ -20,7 +20,9 @@ test('typing someone has not saved yet survives an edit elsewhere on the page', 
   const editor = await openTestEditor(t, docmost, 'p1');
   await editor.typeParagraph('Typed but not saved.');
 
-  const summary = summaryOf(await server.call('edit_page', { pageId: 'p1', oldText: 'Monday', newText: 'Tuesday' }));
+  const summary = summaryOf(
+    await server.call('replace_page_text', { pageId: 'p1', oldText: 'Monday', newText: 'Tuesday' }),
+  );
   assert.equal(summary.liveMerge, true);
   assert.deepEqual(docmost.writes(), []);
 
@@ -39,7 +41,7 @@ test('typing in the same paragraph, before the match, is kept along with the edi
   const editor = await openTestEditor(t, docmost, 'p1');
   await editor.typeInto(1, 0, 'Note: ');
 
-  summaryOf(await server.call('edit_page', { pageId: 'p1', oldText: 'Monday', newText: 'Tuesday' }));
+  summaryOf(await server.call('replace_page_text', { pageId: 'p1', oldText: 'Monday', newText: 'Tuesday' }));
   assert.deepEqual(
     docmost.liveJson('p1'),
     doc(paragraph(text('Intro line.')), paragraph(text('Note: The launch is on Tuesday.'))),
@@ -51,7 +53,9 @@ test('text that exists only in unsaved typing can be edited', async (t) => {
   const editor = await openTestEditor(t, docmost, 'p1');
   await editor.typeParagraph('Draft line');
 
-  const summary = summaryOf(await server.call('edit_page', { pageId: 'p1', oldText: 'Draft', newText: 'Final' }));
+  const summary = summaryOf(
+    await server.call('replace_page_text', { pageId: 'p1', oldText: 'Draft', newText: 'Final' }),
+  );
   assert.equal(summary.editedInPlace, true);
   assert.equal(JSON.stringify(docmost.liveJson('p1')).includes('Final line'), true);
 });
@@ -64,14 +68,14 @@ test('a match across two text pieces in one paragraph is edited in place', async
   });
   const { docmost, server } = await startHarness(t, [twoPieces]);
 
-  summaryOf(await server.call('edit_page', { pageId: 'p1', oldText: 'alpha beta', newText: 'gamma' }));
+  summaryOf(await server.call('replace_page_text', { pageId: 'p1', oldText: 'alpha beta', newText: 'gamma' }));
   docmost.saveLive('p1');
   assert.deepEqual(docmost.page('p1')?.json, doc(paragraph(text('gamma'), text(' end'))));
 });
 
 test('the live-editing connection is closed once the edit returns', async (t) => {
   const { docmost, server } = await startHarness(t, [page()]);
-  summaryOf(await server.call('edit_page', { pageId: 'p1', oldText: 'Monday', newText: 'Tuesday' }));
+  summaryOf(await server.call('replace_page_text', { pageId: 'p1', oldText: 'Monday', newText: 'Tuesday' }));
   for (let waited = 0; docmost.connectionCount() > 0 && waited < 2000; waited += 50) {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
@@ -84,7 +88,7 @@ test('a Markdown rewrite is refused while an open editor holds unsaved typing', 
   const editor = await openTestEditor(t, docmost, 'p1');
   await editor.typeParagraph('Typed but not saved.');
 
-  const result = await server.call('edit_page', { pageId: 'p1', oldText: 'Monday', newText: '**Tuesday**' });
+  const result = await server.call('replace_page_text', { pageId: 'p1', oldText: 'Monday', newText: '**Tuesday**' });
   assert.equal(result.isError, true);
   assert.match(result.text, /has unsaved edits from an open editor/);
   assert.deepEqual(docmost.writes(), []);
@@ -103,7 +107,9 @@ for (const [label, mode] of fallbackCases) {
       docmost.setCollabMode(mode);
     }
     const started = Date.now();
-    const summary = summaryOf(await server.call('edit_page', { pageId: 'p1', oldText: 'Monday', newText: 'Tuesday' }));
+    const summary = summaryOf(
+      await server.call('replace_page_text', { pageId: 'p1', oldText: 'Monday', newText: 'Tuesday' }),
+    );
     assert.ok(Date.now() - started < 5000, `fell back after ${Date.now() - started} ms, not straight away`);
     assert.equal(summary.liveMerge, false);
     assert.match(summary.liveMergeSkipped, /live-editing connection (closed|could not be opened)/);
@@ -118,7 +124,9 @@ for (const [label, mode] of fallbackCases) {
 test('edits fall back after 10 s when the collab server never syncs', async (t) => {
   const { docmost, server } = await startHarness(t, [page()]);
   docmost.setCollabMode('neverSync');
-  const summary = summaryOf(await server.call('edit_page', { pageId: 'p1', oldText: 'Monday', newText: 'Tuesday' }));
+  const summary = summaryOf(
+    await server.call('replace_page_text', { pageId: 'p1', oldText: 'Monday', newText: 'Tuesday' }),
+  );
   assert.equal(summary.liveMerge, false);
   assert.match(summary.liveMergeSkipped, /did not sync within 10 s/);
   assert.equal(docmost.writes().length, 1);
@@ -133,7 +141,7 @@ for (const [mode, message] of refusedCases) {
   test(`a refused live connection (${mode}) is an error and nothing is written`, async (t) => {
     const { docmost, server } = await startHarness(t, [page()]);
     docmost.setCollabMode(mode);
-    const result = await server.call('edit_page', { pageId: 'p1', oldText: 'Monday', newText: 'Tuesday' });
+    const result = await server.call('replace_page_text', { pageId: 'p1', oldText: 'Monday', newText: 'Tuesday' });
     assert.equal(result.isError, true);
     assert.match(result.text, message);
     assert.deepEqual(docmost.writes(), []);
@@ -143,7 +151,7 @@ for (const [mode, message] of refusedCases) {
 test('an edit Docmost never confirms is an error and is not retried over REST', async (t) => {
   const { docmost, server } = await startHarness(t, [page()]);
   docmost.setCollabMode('neverConfirm');
-  const result = await server.call('edit_page', { pageId: 'p1', oldText: 'Monday', newText: 'Tuesday' });
+  const result = await server.call('replace_page_text', { pageId: 'p1', oldText: 'Monday', newText: 'Tuesday' });
   assert.equal(result.isError, true);
   assert.match(result.text, /sent but Docmost did not confirm it within 5 s/);
   assert.deepEqual(docmost.writes(), []);
@@ -151,7 +159,9 @@ test('an edit Docmost never confirms is an error and is not retried over REST', 
 
 test('DOCMOST_COLLAB_URL sends the websocket to another address', async (t) => {
   const { docmost, server } = await startHarness(t, [page()], { collabUrl: '{docmost}/custom-collab' });
-  const summary = summaryOf(await server.call('edit_page', { pageId: 'p1', oldText: 'Monday', newText: 'Tuesday' }));
+  const summary = summaryOf(
+    await server.call('replace_page_text', { pageId: 'p1', oldText: 'Monday', newText: 'Tuesday' }),
+  );
   assert.equal(summary.liveMerge, true);
   assert.deepEqual(docmost.upgradePaths, ['/custom-collab']);
 });
@@ -165,7 +175,9 @@ test('a session revoked before the collab token is fetched leads to one re-login
       docmost.revokeTokens();
     }
   });
-  const summary = summaryOf(await server.call('edit_page', { pageId: 'p1', oldText: 'Monday', newText: 'Tuesday' }));
+  const summary = summaryOf(
+    await server.call('replace_page_text', { pageId: 'p1', oldText: 'Monday', newText: 'Tuesday' }),
+  );
   assert.equal(summary.liveMerge, true);
   assert.equal(docmost.loginCount(), 2);
 });
