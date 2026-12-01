@@ -29,13 +29,13 @@ test('a failed login is not cached, and the right password then logs in', async 
   });
 
   for (const attempt of [1, 2]) {
-    const result = await wrongServer.call('list_spaces');
+    const result = await wrongServer.call('get_workspace');
     assert.equal(result.isError, true);
     assert.match(result.text, /Docmost login failed \(401\): Email or password does not match/);
     assert.equal(docmost.loginCount(), attempt);
   }
 
-  const result = await rightServer.call('list_spaces');
+  const result = await rightServer.call('get_workspace');
   assert.equal(result.isError, false);
   assert.match(result.text, /General/);
   assert.equal(docmost.loginCount(), 3);
@@ -72,11 +72,11 @@ test('an email and password win over a stray token, and neither is refused with 
     await docmost.close();
   });
 
-  const spaces = await both.call('list_spaces');
+  const spaces = await both.call('get_workspace');
   assert.equal(spaces.isError, false, spaces.text);
   assert.equal(docmost.loginCount(), 1);
   assert.match(
-    (await neither.call('list_spaces')).text,
+    (await neither.call('get_workspace')).text,
     /^Missing DOCMOST_EMAIL, DOCMOST_PASSWORD\. .* For an account with MFA, set DOCMOST_AUTH_TOKEN instead of the email and password\.$/,
   );
 });

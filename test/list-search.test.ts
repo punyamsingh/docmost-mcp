@@ -57,7 +57,7 @@ test('list_pages never returns more than the cap, even from a batch larger than 
   assert.equal(note, 'first 1000 pages only; the rest were not fetched]');
 });
 
-test('list_spaces lists every space, and says when it stopped at the item cap', async (t) => {
+test('get_workspace lists every space, and says when it stopped at the item cap', async (t) => {
   const spaces = Array.from({ length: 1001 }, (_, index) => ({
     id: `s${index}`,
     name: `Space ${index}`,
@@ -65,23 +65,22 @@ test('list_spaces lists every space, and says when it stopped at the item cap', 
   }));
   const { server } = await startHarness(t, [], { spaces });
 
-  const result = await server.call('list_spaces');
-  assert.match(result.text, /\n\n\[first 1000 spaces only; the rest were not fetched\]$/);
+  const result = JSON.parse((await server.call('get_workspace')).text);
+  assert.equal(result.spaces.length, 1000);
+  assert.equal(result.note, 'first 1000 spaces only; the rest were not fetched');
 
   const { server: smallServer } = await startHarness(t, []);
-  assert.deepEqual(JSON.parse((await smallServer.call('list_spaces')).text), [
-    { id: SPACE_ID, name: 'General', slug: 'general' },
-  ]);
+  const small = JSON.parse((await smallServer.call('get_workspace')).text);
+  assert.deepEqual(small.spaces, [{ id: SPACE_ID, name: 'General', slug: 'general' }]);
+  assert.equal(small.note, undefined);
 });
 
-test('search_pages returns spaceId and updatedAt, and pages through results by offset', async (t) => {
+test('find_pages with a query returns spaceId and updatedAt, and pages through results by cursor', async (t) => {
   const { docmost, server } = await startHarness(t, manyPages(5));
 
-  const first = await server.call('search_pages', { query: 'page', limit: 2 });
-  const [json, note] = first.text.split('\n\n[');
-  const results = JSON.parse(json ?? '');
+  const first = JSON.parse((await server.call('find_pages', { query: 'page', limit: 2 })).text);
   assert.deepEqual(
-    results.map((result: { id: string; spaceId: string; space: string; updatedAt: string }) => [
+    first.pages.map((result: { id: string; spaceId: string; space: string; updatedAt: string }) => [
       result.id,
       result.spaceId,
       result.space,
@@ -92,13 +91,14 @@ test('search_pages returns spaceId and updatedAt, and pages through results by o
       ['p2', SPACE_ID, 'General', '2026-11-25T10:00:00.000Z'],
     ],
   );
-  assert.equal(note, 'call search_pages with offset 2 for more]');
+  assert.equal(first.nextCursor, '2');
 
-  const last = await server.call('search_pages', { query: 'page', limit: 2, offset: 4 });
+  const last = JSON.parse((await server.call('find_pages', { query: 'page', limit: 2, cursor: '4' })).text);
   assert.deepEqual(
-    JSON.parse(last.text).map((result: { id: string }) => result.id),
+    last.pages.map((result: { id: string }) => result.id),
     ['p5'],
   );
+  assert.equal(last.nextCursor, null);
   assert.deepEqual(
     docmost.requests.filter((request) => request.endpoint === '/search').map((request) => request.body.offset),
     [0, 4],
@@ -111,7 +111,7 @@ test('creates a space, then renames it and changes its slug and description as i
   const created = await server.call('create_space', { name: 'Engineering', slug: 'eng' });
   assert.equal(created.isError, false, created.text);
   assert.deepEqual(JSON.parse(created.text), { id: 'space-2', name: 'Engineering', slug: 'eng', description: null });
-  assert.match((await server.call('list_spaces')).text, /Engineering/);
+  assert.match((await server.call('get_workspace')).text, /Engineering/);
 
   const taken = await server.call('create_space', { name: 'General two', slug: 'general' });
   assert.equal(taken.isError, true);
@@ -163,4 +163,25 @@ test('space writes refuse a bad slug or an empty update before calling Docmost',
   assert.equal(empty.isError, true);
   assert.equal(empty.text, 'Provide at least one of name, slug or description.');
   assert.equal(docmost.requests.filter((entry) => entry.endpoint.startsWith('/spaces/')).length, 0);
+});
+
+test('find_pages refuses filters Docmost cannot combine, a trash list without a space, and a foreign cursor', async (t) => {
+  const { docmost, server } = await startHarness(t, manyPages(2));
+
+  for (const args of [
+    { query: 'page', label: 'runbook' },
+    { query: 'page', inTrash: true, spaceId: SPACE_ID },
+    { label: 'runbook', inTrash: true, spaceId: SPACE_ID },
+  ]) {
+    const result = await server.call('find_pages', args);
+    assert.equal(result.text, 'Pass one of query, label or inTrash; Docmost cannot combine them in one search.');
+  }
+  const trash = await server.call('find_pages', { inTrash: true });
+  assert.equal(trash.text, 'inTrash needs spaceId, since each space has its own trash.');
+  const cursor = await server.call('find_pages', { query: 'page', cursor: 'abc' });
+  assert.match(cursor.text, /^cursor "abc" is not from a search/);
+  assert.equal(docmost.requests.filter((request) => request.endpoint !== '/auth/login').length, 0);
+
+  const list = await server.call('list_pages', {});
+  assert.equal(list.text, 'Provide spaceId or parentPageId; find_pages lists recently updated pages.');
 });

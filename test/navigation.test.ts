@@ -211,7 +211,7 @@ test('a revision of another page is refused, by get_page and by restore_page', a
   assert.deepEqual(docmost.writes(), []);
 });
 
-test('list_pages with no space or parent lists recently updated pages, and recent narrows them to a space', async (t) => {
+test('find_pages with no filter lists recently updated pages, optionally within one space', async (t) => {
   const { docmost, server } = await startHarness(t, [
     makePage({ id: 'old', updatedAt: '2026-11-01T10:00:00.000Z' }),
     makePage({ id: 'new', updatedAt: '2026-11-25T10:00:00.000Z', parentPageId: 'old' }),
@@ -219,7 +219,7 @@ test('list_pages with no space or parent lists recently updated pages, and recen
     makePage({ id: 'trashed', updatedAt: '2026-11-26T10:00:00.000Z', deletedAt: '2026-11-26T10:00:00.000Z' }),
   ]);
 
-  const all = resultOf(await server.call('list_pages', { limit: 2 }));
+  const all = resultOf(await server.call('find_pages', { limit: 2 }));
   assert.deepEqual(all.pages[0], {
     id: 'new',
     slugId: 'Snew',
@@ -237,14 +237,12 @@ test('list_pages with no space or parent lists recently updated pages, and recen
   );
   assert.equal(typeof all.nextCursor, 'string');
 
-  const inSpace = resultOf(await server.call('list_pages', { spaceId: 'space-1', recent: true }));
+  const inSpace = resultOf(await server.call('find_pages', { spaceId: 'space-1' }));
   assert.deepEqual(
     inSpace.pages.map((page: { id: string }) => page.id),
     ['new', 'old'],
   );
   assert.equal(inSpace.nextCursor, null);
-  const underParent = await server.call('list_pages', { parentPageId: 'old', recent: true });
-  assert.match(underParent.text, /^recent lists pages across a space, not under a parent/);
 });
 
 test('get_page gives the path of ancestors from the space root down to the page', async (t) => {
@@ -346,17 +344,13 @@ test('a restore is refused for a page in the trash', async (t) => {
   assert.deepEqual(docmost.writes(), []);
 });
 
-test('returns the logged-in user with their role, workspace and member count', async (t) => {
+test('get_workspace returns the workspace, the signed-in account and the spaces', async (t) => {
   const { server } = await startHarness(t, [], { members: [{ id: 'user-2', name: 'Priya Sharma' }] });
 
-  assert.deepEqual(resultOf(await server.call('get_current_user')), {
-    id: ACCOUNT.id,
-    name: ACCOUNT.name,
-    email: EMAIL,
-    role: 'owner',
-    workspaceId: WORKSPACE.id,
-    workspace: WORKSPACE.name,
-    memberCount: 2,
+  assert.deepEqual(resultOf(await server.call('get_workspace')), {
+    workspace: { id: WORKSPACE.id, name: WORKSPACE.name, memberCount: 2 },
+    account: { id: ACCOUNT.id, name: ACCOUNT.name, email: EMAIL, role: 'owner' },
+    spaces: [{ id: 'space-1', name: 'General', slug: 'general' }],
   });
 });
 
@@ -369,13 +363,11 @@ test('lists workspace members matching a query, with emails, roles and nextCurso
     ],
   });
 
-  const first = resultOf(await server.call('list_workspace_members', { query: 'PRIY', limit: 1 }));
+  const first = resultOf(await server.call('list_members', { query: 'PRIY', limit: 1 }));
   assert.deepEqual(first.members, [{ id: 'user-2', name: 'Priya Sharma', email: 'priya@example.test', role: 'admin' }]);
   assert.equal(typeof first.nextCursor, 'string');
 
-  const rest = resultOf(
-    await server.call('list_workspace_members', { query: 'PRIY', limit: 1, cursor: first.nextCursor }),
-  );
+  const rest = resultOf(await server.call('list_members', { query: 'PRIY', limit: 1, cursor: first.nextCursor }));
   assert.deepEqual(rest, {
     members: [{ id: 'user-3', name: 'Priyanka Rao', email: 'user-3@example.test', role: 'member' }],
     nextCursor: null,
@@ -398,7 +390,7 @@ test('lists the pages linking to a page, then the pages it links to', async (t) 
   ]);
 
   const incoming = resultOf(
-    await server.call('list_backlinks', { pageId: `${docmost.url}/p/Shub`, direction: 'incoming' }),
+    await server.call('list_page_links', { pageId: `${docmost.url}/p/Shub`, direction: 'incoming' }),
   );
   assert.deepEqual(incoming, {
     pages: [
@@ -424,7 +416,7 @@ test('lists the pages linking to a page, then the pages it links to', async (t) 
     nextCursor: null,
   });
 
-  const outgoing = resultOf(await server.call('list_backlinks', { pageId: 'hub', direction: 'outgoing' }));
+  const outgoing = resultOf(await server.call('list_page_links', { pageId: 'hub', direction: 'outgoing' }));
   assert.deepEqual(
     outgoing.pages.map((page: { id: string }) => page.id),
     ['spoke'],
@@ -441,7 +433,7 @@ test('lists the pages linking to a page, then the pages it links to', async (t) 
 test('adds labels normalised as Docmost does, then removes one by name, returning the labels each time', async (t) => {
   const { docmost, server } = await startHarness(t, [makePage({ id: 'p1', labels: ['ops'] })]);
 
-  const added = resultOf(await server.call('update_page_labels', { pageId: 'p1', add: ['Runbook', ' on call '] }));
+  const added = resultOf(await server.call('update_page', { pageId: 'p1', addLabels: ['Runbook', ' on call '] }));
   assert.deepEqual(added, { labels: ['ops', 'runbook', 'on-call'] });
   const read = readPageResult((await server.call('get_page', { pageId: 'Sp1' })).text);
   assert.deepEqual(read.header.labels, ['ops', 'runbook', 'on-call']);
@@ -452,7 +444,7 @@ test('adds labels normalised as Docmost does, then removes one by name, returnin
     ['p1', 'p1', 'p1', 'p1'],
   );
 
-  const removed = resultOf(await server.call('update_page_labels', { pageId: 'p1', remove: ['RUNBOOK'] }));
+  const removed = resultOf(await server.call('update_page', { pageId: 'p1', removeLabels: ['RUNBOOK'] }));
   assert.deepEqual(removed, { labels: ['ops', 'on-call'] });
   assert.deepEqual(
     docmost.requests
@@ -472,7 +464,7 @@ test('finds the pages carrying a label within one space only', async (t) => {
     makePage({ id: 'elsewhere', labels: ['runbook'], spaceId: 'space-2' }),
   ]);
 
-  const result = resultOf(await server.call('find_pages_by_label', { label: 'Runbook', spaceId: 'space-1' }));
+  const result = resultOf(await server.call('find_pages', { label: 'Runbook', spaceId: 'space-1' }));
   assert.deepEqual(result, {
     pages: [
       {
@@ -487,17 +479,31 @@ test('finds the pages carrying a label within one space only', async (t) => {
     ],
     nextCursor: null,
   });
-  const everywhere = resultOf(await server.call('find_pages_by_label', { label: 'runbook' }));
+  const everywhere = resultOf(await server.call('find_pages', { label: 'runbook' }));
   assert.deepEqual(
     everywhere.pages.map((page: { id: string }) => page.id),
     ['here', 'elsewhere'],
   );
 });
 
+test('label changes mixed with any other update_page change are refused before anything changes', async (t) => {
+  const { docmost, server } = await startHarness(t, [makePage({ id: 'p1', labels: ['ops'] })]);
+
+  for (const other of [{ title: 'New' }, { markdown: 'x', operation: 'append' }, { expectedUpdatedAt: START_TIME }]) {
+    const result = await server.call('update_page', { pageId: 'p1', addLabels: ['runbook'], ...other });
+    assert.equal(
+      result.text,
+      'Change labels in a separate update_page call with only pageId, addLabels and removeLabels. Nothing changed.',
+    );
+  }
+  assert.deepEqual(docmost.page('p1')?.labels, ['ops']);
+  assert.deepEqual(docmost.writes(), []);
+});
+
 test('removing a label the page does not have is refused before anything changes, listing its labels', async (t) => {
   const { docmost, server } = await startHarness(t, [makePage({ id: 'p1', labels: ['ops', 'runbook'] })]);
 
-  const result = await server.call('update_page_labels', { pageId: 'p1', add: ['new'], remove: ['on-call'] });
+  const result = await server.call('update_page', { pageId: 'p1', addLabels: ['new'], removeLabels: ['on-call'] });
   assert.equal(result.isError, true);
   assert.match(result.text, /Refused: the page has no on-call label; its labels are ops, runbook\. Nothing changed\./);
   assert.deepEqual(docmost.page('p1')?.labels, ['ops', 'runbook']);
@@ -510,7 +516,7 @@ test('removing a label the page does not have is refused before anything changes
 test('a label name Docmost would reject is refused before anything changes', async (t) => {
   const { docmost, server } = await startHarness(t, [makePage({ id: 'p1' })]);
 
-  const result = await server.call('update_page_labels', { pageId: 'p1', add: ['ok', 'no/slash', '~tilde'] });
+  const result = await server.call('update_page', { pageId: 'p1', addLabels: ['ok', 'no/slash', '~tilde'] });
   assert.equal(result.isError, true);
   assert.match(result.text, /Refused: invalid label name "no\/slash", "~tilde"/);
   assert.deepEqual(
@@ -521,14 +527,14 @@ test('a label name Docmost would reject is refused before anything changes', asy
 
 test('a Docmost without the backlink and label endpoints gets a needs-0.90 error, and get_page leaves labels out', async (t) => {
   const { docmost, server } = await startHarness(t, [makePage({ id: 'p1' })]);
-  const missingPage = await server.call('list_backlinks', { pageId: 'nope', direction: 'incoming' });
+  const missingPage = await server.call('list_page_links', { pageId: 'nope', direction: 'incoming' });
   assert.match(missingPage.text, /failed \(404\): Page not found/);
   docmost.removeEndpoints('/pages/backlinks', '/pages/labels', '/labels/pages');
 
   for (const [name, args] of [
-    ['list_backlinks', { pageId: 'p1', direction: 'incoming' }],
-    ['update_page_labels', { pageId: 'p1', add: ['runbook'] }],
-    ['find_pages_by_label', { label: 'runbook' }],
+    ['list_page_links', { pageId: 'p1', direction: 'incoming' }],
+    ['update_page', { pageId: 'p1', addLabels: ['runbook'] }],
+    ['find_pages', { label: 'runbook' }],
   ] as const) {
     const result = await server.call(name, args);
     assert.equal(result.isError, true, name);
