@@ -126,7 +126,7 @@ test('reads a revision as Markdown converted from its editor JSON', async (t) =>
     makePage({ id: 'p1', history: [revision('h1', '2026-11-20T10:00:00.000Z', ...content)] }),
   ]);
 
-  const { header, body } = readRevision(await server.call('get_page_revision', { historyId: 'h1' }));
+  const { header, body } = readRevision(await server.call('get_page', { pageId: 'p1', historyId: 'h1' }));
   assert.deepEqual(header, {
     historyId: 'h1',
     pageId: 'p1',
@@ -182,21 +182,36 @@ test('windows a long revision like get_page', async (t) => {
     makePage({ id: 'p1', history: [revision('h1', '2026-11-20T10:00:00.000Z', ...lines)] }),
   ]);
 
-  const window = readRevision(await server.call('get_page_revision', { historyId: 'h1', offset: 5, limit: 1 }));
+  const window = readRevision(await server.call('get_page', { pageId: 'p1', historyId: 'h1', offset: 5, limit: 1 }));
   assert.equal(window.header.totalLines, 59);
   assert.equal(window.header.nextOffset, 6);
-  assert.equal(window.body, 'line 3\n\n[lines 5–5 of 59; call get_page_revision with offset 6 for more]');
+  assert.equal(window.body, 'line 3\n\n[lines 5–5 of 59; call get_page with the same historyId and offset 6 for more]');
 });
 
 test('an unknown revision id comes back as a tool error', async (t) => {
   const { server } = await startHarness(t, [makePage({ id: 'p1' })]);
 
-  const result = await server.call('get_page_revision', { historyId: 'missing' });
+  const result = await server.call('get_page', { pageId: 'p1', historyId: 'missing' });
   assert.equal(result.isError, true);
   assert.match(result.text, /Page history not found/);
 });
 
-test('lists recently updated pages, optionally within one space', async (t) => {
+test('a revision of another page is refused, by get_page and by restore_page', async (t) => {
+  const { docmost, server } = await startHarness(t, [
+    makePage({ id: 'p1', history: [revision('h1', '2026-11-20T10:00:00.000Z', paragraph(text('old')))] }),
+    makePage({ id: 'p2' }),
+  ]);
+
+  const read = await server.call('get_page', { pageId: 'p2', historyId: 'h1' });
+  assert.equal(read.text, 'Revision h1 belongs to another page, not p2.');
+  const restore = await server.call('restore_page', { pageId: 'Sp2', historyId: 'h1' });
+  assert.equal(restore.text, 'Revision h1 belongs to Page p1, not Sp2. Nothing changed.');
+  const stray = await server.call('restore_page', { pageId: 'p1', expectedUpdatedAt: START_TIME });
+  assert.equal(stray.text, 'expectedUpdatedAt applies to a revision restore; pass historyId with it.');
+  assert.deepEqual(docmost.writes(), []);
+});
+
+test('list_pages with no space or parent lists recently updated pages, and recent narrows them to a space', async (t) => {
   const { docmost, server } = await startHarness(t, [
     makePage({ id: 'old', updatedAt: '2026-11-01T10:00:00.000Z' }),
     makePage({ id: 'new', updatedAt: '2026-11-25T10:00:00.000Z', parentPageId: 'old' }),
@@ -204,7 +219,7 @@ test('lists recently updated pages, optionally within one space', async (t) => {
     makePage({ id: 'trashed', updatedAt: '2026-11-26T10:00:00.000Z', deletedAt: '2026-11-26T10:00:00.000Z' }),
   ]);
 
-  const all = resultOf(await server.call('list_recent_pages', { limit: 2 }));
+  const all = resultOf(await server.call('list_pages', { limit: 2 }));
   assert.deepEqual(all.pages[0], {
     id: 'new',
     slugId: 'Snew',
@@ -222,15 +237,17 @@ test('lists recently updated pages, optionally within one space', async (t) => {
   );
   assert.equal(typeof all.nextCursor, 'string');
 
-  const inSpace = resultOf(await server.call('list_recent_pages', { spaceId: 'space-1' }));
+  const inSpace = resultOf(await server.call('list_pages', { spaceId: 'space-1', recent: true }));
   assert.deepEqual(
     inSpace.pages.map((page: { id: string }) => page.id),
     ['new', 'old'],
   );
   assert.equal(inSpace.nextCursor, null);
+  const underParent = await server.call('list_pages', { parentPageId: 'old', recent: true });
+  assert.match(underParent.text, /^recent lists pages across a space, not under a parent/);
 });
 
-test('returns the breadcrumb path from the space root down to the page', async (t) => {
+test('get_page gives the path of ancestors from the space root down to the page', async (t) => {
   const { docmost, server } = await startHarness(t, [
     makePage({ id: 'root' }),
     makePage({ id: 'mid', parentPageId: 'root' }),
@@ -238,12 +255,13 @@ test('returns the breadcrumb path from the space root down to the page', async (
     makePage({ id: 'trashedChild', parentPageId: 'leaf', deletedAt: '2026-11-26T10:00:00.000Z' }),
   ]);
 
-  const result = resultOf(await server.call('get_page_breadcrumbs', { pageId: `${docmost.url}/p/leaf-title-Sleaf` }));
-  assert.deepEqual(result.path, [
-    { id: 'root', slugId: 'Sroot', title: 'Page root', hasChildren: true, url: `${docmost.url}/p/Sroot` },
-    { id: 'mid', slugId: 'Smid', title: 'Page mid', hasChildren: true, url: `${docmost.url}/p/Smid` },
-    { id: 'leaf', slugId: 'Sleaf', title: 'Page leaf', hasChildren: false, url: `${docmost.url}/p/Sleaf` },
+  const { header } = readRevision(await server.call('get_page', { pageId: `${docmost.url}/p/leaf-title-Sleaf` }));
+  assert.deepEqual(header.path, [
+    { id: 'root', title: 'Page root' },
+    { id: 'mid', title: 'Page mid' },
   ]);
+  const outline = resultOf(await server.call('get_page', { pageId: 'root', outline: true }));
+  assert.deepEqual(outline.path, []);
 });
 
 const restoreFixture = (fields: Partial<FakePage> = {}) => {
@@ -271,7 +289,7 @@ test('restores a revision as editor JSON into the open editor, keeping diagrams 
   await openTestEditor(t, docmost, 'p1');
 
   const result = resultOf(
-    await server.call('restore_page_revision', { historyId: 'h1', expectedUpdatedAt: START_TIME }),
+    await server.call('restore_page', { pageId: 'p1', historyId: 'h1', expectedUpdatedAt: START_TIME }),
   );
   assert.deepEqual(result.restoredFrom, {
     historyId: 'h1',
@@ -293,7 +311,7 @@ test('restores a revision as editor JSON into the open editor, keeping diagrams 
 test('a restore is refused when the page changed since expectedUpdatedAt', async (t) => {
   const { docmost, server } = await startHarness(t, [restoreFixture({ updatedAt: '2026-11-26T09:00:00.000Z' })]);
 
-  const result = await server.call('restore_page_revision', { historyId: 'h1', expectedUpdatedAt: START_TIME });
+  const result = await server.call('restore_page', { pageId: 'p1', historyId: 'h1', expectedUpdatedAt: START_TIME });
   assert.equal(result.isError, true);
   assert.match(result.text, /Page changed at 2026-11-26T09:00:00.000Z/);
   assert.deepEqual(docmost.writes(), []);
@@ -304,7 +322,7 @@ test('a restore is refused while an open editor holds unsaved typing', async (t)
   const editor = await openTestEditor(t, docmost, 'p1');
   await editor.typeParagraph('Typed but not saved.');
 
-  const result = await server.call('restore_page_revision', { historyId: 'h1' });
+  const result = await server.call('restore_page', { pageId: 'p1', historyId: 'h1' });
   assert.equal(result.isError, true);
   assert.match(result.text, /Refused: Current title has unsaved edits from an open editor/);
   assert.deepEqual(docmost.writes(), []);
@@ -313,7 +331,7 @@ test('a restore is refused while an open editor holds unsaved typing', async (t)
 test('a restore goes through the saved page when the live document is unreachable, and says why', async (t) => {
   const { docmost, server } = await startHarness(t, [restoreFixture()], { collabUrl: await closedPortUrl() });
 
-  const result = resultOf(await server.call('restore_page_revision', { historyId: 'h1' }));
+  const result = resultOf(await server.call('restore_page', { pageId: 'p1', historyId: 'h1' }));
   assert.match(result.typingCheckSkipped, /live-editing connection (closed|could not be opened)/);
   assert.equal(result.commentHighlightsRemoved, 1);
   assert.deepEqual(docmost.page('p1')?.json, docmost.page('p1')?.history?.[0]?.content);
@@ -322,7 +340,7 @@ test('a restore goes through the saved page when the live document is unreachabl
 test('a restore is refused for a page in the trash', async (t) => {
   const { docmost, server } = await startHarness(t, [restoreFixture({ deletedAt: '2026-11-26T10:00:00.000Z' })]);
 
-  const result = await server.call('restore_page_revision', { historyId: 'h1' });
+  const result = await server.call('restore_page', { pageId: 'p1', historyId: 'h1' });
   assert.equal(result.isError, true);
   assert.match(result.text, /Current title is in the trash; bring it back with restore_page first/);
   assert.deepEqual(docmost.writes(), []);

@@ -25,7 +25,7 @@ const statusWithHost = (url: string, host: string, token: string) =>
       .end(body);
   });
 
-test('lists the 37 tools with their annotations and sends the instructions', async (t) => {
+test('lists the 29 tools with their annotations and sends the instructions', async (t) => {
   const { docmost, server } = await startHarness(t, []);
   const { tools } = await server.client.listTools();
   const readOnly = { readOnlyHint: true, openWorldHint: true };
@@ -39,10 +39,6 @@ test('lists the 37 tools with their annotations and sends the instructions', asy
     search_pages: readOnly,
     get_page: readOnly,
     list_page_history: readOnly,
-    get_page_revision: readOnly,
-    restore_page_revision: { ...write, destructiveHint: true, idempotentHint: true },
-    list_recent_pages: readOnly,
-    get_page_breadcrumbs: readOnly,
     get_current_user: readOnly,
     list_workspace_members: readOnly,
     list_backlinks: readOnly,
@@ -50,24 +46,20 @@ test('lists the 37 tools with their annotations and sends the instructions', asy
     find_pages_by_label: readOnly,
     create_page: { ...write, destructiveHint: false },
     update_page: { ...write, destructiveHint: true },
-    edit_page: { ...write, destructiveHint: true },
-    edit_section: { ...write, destructiveHint: true },
+    replace_page_text: { ...write, destructiveHint: true },
     move_page: { ...write, destructiveHint: false, idempotentHint: true },
     delete_page: { ...write, destructiveHint: true, idempotentHint: true },
-    restore_page: { ...write, destructiveHint: false },
+    restore_page: { ...write, destructiveHint: true },
     list_trash: readOnly,
     duplicate_page: { ...write, destructiveHint: false },
     list_comments: readOnly,
     add_comment: { ...write, destructiveHint: false },
-    reply_to_comment: { ...write, destructiveHint: false },
-    edit_comment: { ...write, destructiveHint: true, idempotentHint: true },
+    update_comment: { ...write, destructiveHint: true, idempotentHint: true },
     delete_comment: { ...write, destructiveHint: true },
-    resolve_comment: { ...write, destructiveHint: false, idempotentHint: true },
     upload_attachment: { ...write, destructiveHint: false },
     list_attachments: readOnly,
     delete_attachment: { ...write, destructiveHint: true },
-    export_page: { ...write, destructiveHint: false },
-    export_space: { ...write, destructiveHint: false },
+    export_pages: { ...write, destructiveHint: false },
     import_files: { ...write, destructiveHint: false },
   });
   assert.match(server.client.getInstructions() ?? '', /Read a page with get_page before changing it/);
@@ -87,9 +79,6 @@ test('read-only mode lists only the tools that leave Docmost unchanged, and reje
       'search_pages',
       'get_page',
       'list_page_history',
-      'get_page_revision',
-      'list_recent_pages',
-      'get_page_breadcrumbs',
       'get_current_user',
       'list_workspace_members',
       'list_backlinks',
@@ -97,8 +86,7 @@ test('read-only mode lists only the tools that leave Docmost unchanged, and reje
       'list_trash',
       'list_comments',
       'list_attachments',
-      'export_page',
-      'export_space',
+      'export_pages',
     ],
   );
   assert.match(server.client.getInstructions() ?? '', /^Read-only Docmost wiki access/);

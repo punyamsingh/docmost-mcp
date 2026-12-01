@@ -803,7 +803,7 @@ export const editorToMarkdown = (document: EditorNode): string => blocksToMarkdo
 
 const unsupportedMarkdown = (construct: string) =>
   new Error(
-    `Refused: edit_section can't write ${construct}; use edit_page or update_page for that content. Nothing changed.`,
+    `Refused: a section edit can't write ${construct}; use replace_page_text, or update_page without heading, for that content. Nothing changed.`,
   );
 
 const FENCE_LINE = /^ {0,3}(`{3,}|~{3,})[ \t]*([^`\s]*)[^`]*$/;
@@ -1165,7 +1165,7 @@ export const findSectionBlocks = (document: EditorNode, heading: string) => {
   }
   if (matches.length > 1) {
     throw new Error(
-      `"${heading}" matches ${matches.length} headings, so the section is ambiguous; give one of them different text with edit_page first. Nothing changed.`,
+      `"${heading}" matches ${matches.length} headings, so the section is ambiguous; give one of them different text with replace_page_text first. Nothing changed.`,
     );
   }
   const start = blocks.indexOf(match.block);
@@ -1345,6 +1345,7 @@ export type EditPageInput = {
 };
 
 export type RestorePageRevisionInput = {
+  pageId: string;
   historyId: string;
   expectedUpdatedAt?: string;
 };
@@ -1886,7 +1887,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
   const refuseUnsavedTyping = (live: LiveDocument | undefined, page: EditorPage) => {
     if (live !== undefined && visibleText(live.document) !== visibleText(page.content ?? { type: 'doc' })) {
       throw new DocmostError(
-        `Refused: ${page.title ?? page.id} has unsaved edits from an open editor, which rewriting the body would delete. Docmost saves them within 45 seconds, so retry in a minute, or make a plain-text edit_page, which merges with them.`,
+        `Refused: ${page.title ?? page.id} has unsaved edits from an open editor, which rewriting the body would delete. Docmost saves them within 45 seconds, so retry in a minute, or make a plain-text replace_page_text, which merges with them.`,
       );
     }
   };
@@ -2226,8 +2227,11 @@ export const createDocmostClient = (config: DocmostConfig) => {
     }
   };
 
-  const replyToComment = async (commentId: string, text: string) => {
+  const replyToComment = async (pageReference: string, commentId: string, text: string) => {
     const target = await commentInfo(commentId);
+    if ((await resolvePageId(pageReference)) !== target.pageId) {
+      throw new DocmostError(`Comment ${commentId} is on another page, not ${pageReference}. Nothing was posted.`);
+    }
     const content = await buildCommentContent(text);
     const threadId = target.parentCommentId ?? target.id;
     const reply = await post(
@@ -2439,6 +2443,12 @@ export const createDocmostClient = (config: DocmostConfig) => {
       throw new DocmostError(`Revision ${revision.id} has no saved content to restore. Nothing changed.`);
     }
     const currentPage = await post('/pages/info', { pageId: revision.pageId }, editorPageSchema);
+    const pageReference = normalizePageReference(input.pageId);
+    if (pageReference !== currentPage.id && pageReference !== currentPage.slugId) {
+      throw new DocmostError(
+        `Revision ${revision.id} belongs to ${currentPage.title ?? currentPage.id}, not ${input.pageId}. Nothing changed.`,
+      );
+    }
     if (currentPage.deletedAt) {
       throw new DocmostError(
         `${currentPage.title ?? currentPage.id} is in the trash; bring it back with restore_page first. Nothing changed.`,
