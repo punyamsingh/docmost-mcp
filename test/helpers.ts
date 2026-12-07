@@ -37,11 +37,13 @@ export const startServer = async (
       },
     }),
   );
+  // Listing the tools makes the client check every result against the tool's published output schema.
+  await client.listTools();
 
   const call = async (name: string, args: Record<string, unknown> = {}) => {
     const result = CallToolResultSchema.parse(await client.callTool({ name, arguments: args }));
     const text = result.content.map((item) => (item.type === 'text' ? item.text : '')).join('');
-    return { isError: result.isError === true, text };
+    return { isError: result.isError === true, text, structured: result.structuredContent };
   };
 
   return { client, call, cacheHome, close: () => client.close() };

@@ -47,7 +47,7 @@ const paginatedSchema = <ItemSchema extends z.ZodType>(itemSchema: ItemSchema) =
     }),
   });
 
-const spaceSchema = z.object({
+export const spaceSchema = z.object({
   id: z.string(),
   name: z.string(),
   slug: z.string(),

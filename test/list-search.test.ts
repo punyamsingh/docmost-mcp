@@ -43,6 +43,7 @@ test('list_pages says when it stopped at the item cap', async (t) => {
   const [json, note] = result.text.split('\n\n[');
   assert.equal(JSON.parse(json ?? '').length, 1000);
   assert.equal(note, 'first 1000 pages only; the rest were not fetched]');
+  assert.equal(result.structured?.note, 'first 1000 pages only; the rest were not fetched');
 });
 
 test('list_pages never returns more than the cap, even from a batch larger than asked for', async (t) => {

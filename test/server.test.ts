@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { request } from 'node:http';
 import { test } from 'node:test';
-import { makePage } from './fake-docmost.ts';
+import { SPACE_ID, makePage } from './fake-docmost.ts';
 import { connectHttpClient, runHttpServer, startHarness } from './helpers.ts';
 
 const statusWithHost = (url: string, host: string, token: string) =>
@@ -61,6 +61,35 @@ test('lists the 24 tools with their annotations and sends the instructions', asy
   const packageJson = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
   assert.equal(server.client.getServerVersion()?.version, packageJson.version);
   assert.equal(docmost.requests.length, 0);
+});
+
+test('every tool but get_page publishes an output schema that allows fields it does not list', async (t) => {
+  const { server } = await startHarness(t, []);
+  const { tools } = await server.client.listTools();
+
+  assert.deepEqual(
+    tools.filter((tool) => tool.outputSchema === undefined).map((tool) => tool.name),
+    ['get_page'],
+  );
+  assert.doesNotMatch(JSON.stringify(tools.map((tool) => tool.outputSchema)), /"additionalProperties":false/);
+});
+
+test('results carry their data as structured content too, except get_page and errors', async (t) => {
+  const { server } = await startHarness(t, [makePage({ id: 'p1' })]);
+
+  const workspace = await server.call('get_workspace');
+  assert.deepEqual(workspace.structured, JSON.parse(workspace.text));
+
+  const pages = await server.call('list_pages', { spaceId: SPACE_ID });
+  assert.deepEqual(pages.structured, { pages: JSON.parse(pages.text) });
+
+  const page = await server.call('get_page', { pageId: 'p1' });
+  assert.equal(page.isError, false);
+  assert.equal(page.structured, undefined);
+
+  const refused = await server.call('list_pages');
+  assert.equal(refused.isError, true);
+  assert.equal(refused.structured, undefined);
 });
 
 test('read-only mode lists only the tools that leave Docmost unchanged, and rejects a bad value', async (t) => {
