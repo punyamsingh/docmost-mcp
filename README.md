@@ -57,6 +57,8 @@ Docmost's official MCP server and API keys are part of its paid Enterprise editi
 
 Every tool that takes a page accepts a page id, a slug id, or the page URL copied from the browser.
 
+Every tool except `get_page` publishes an output schema and returns its result as structured content as well as JSON text. `get_page` returns text only, because some clients give the model just the structured half, where a page's Markdown would arrive as one escaped JSON string.
+
 `get_workspace` returns at most 1000 spaces and `list_pages` at most 1000 pages; a longer list comes with a note saying it was cut short.
 
 Pass the `updatedAt` from `get_page` as `expectedUpdatedAt` to `update_page`, and the change is refused if someone changed the page in the meantime. `replace_page_text` reads the current body itself, so it applies on top of other people's changes as long as the text still matches exactly once.

@@ -19,6 +19,25 @@ const parseResult = (text: string) => resultSchema.parse(JSON.parse(text));
 const pageMoveRequests = (requests: { endpoint: string }[]) =>
   requests.map((entry) => entry.endpoint).filter((endpoint) => /^\/pages\/(move|delete|restore)/.test(endpoint));
 
+test('create_page creates a page at the space root or under a parent, and needs one of them', async (t) => {
+  const { server } = await startHarness(t, [makePage({ id: 'parent' })]);
+
+  const root = await server.call('create_page', { title: 'Root', markdown: 'Body', spaceId: SPACE_ID });
+  assert.equal(root.isError, false);
+  assert.deepEqual(root.structured, JSON.parse(root.text));
+  assert.equal(root.structured?.title, 'Root');
+  assert.equal(root.structured?.parentPageId, null);
+
+  const child = await server.call('create_page', { title: 'Child', markdown: 'Body', parentPageId: 'parent' });
+  assert.equal(child.structured?.parentPageId, 'parent');
+  assert.equal(child.structured?.spaceId, SPACE_ID);
+  assert.equal((await server.call('get_page', { pageId: String(child.structured?.id) })).isError, false);
+
+  const refused = await server.call('create_page', { title: 'Nowhere', markdown: 'Body' });
+  assert.equal(refused.isError, true);
+  assert.match(refused.text, /Provide spaceId, parentPageId, or both\./);
+});
+
 test('moves a page by URL under a parent given by slug, after its last child', async (t) => {
   const { docmost, server } = await startHarness(t, [
     makePage({ id: 'p1', position: 'a0abc' }),

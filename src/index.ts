@@ -9,6 +9,7 @@ import {
   MAX_LIST_ITEMS,
   normalizeHeading,
   normalizePageReference,
+  spaceSchema,
   type DocmostClient,
   type DocmostLinkedPage,
   type DocmostPage,
@@ -24,19 +25,32 @@ const getClient = (): DocmostClient => {
   return docmostClient;
 };
 
-const runTool = async (action: (client: DocmostClient) => Promise<string>): Promise<CallToolResult> => {
-  try {
-    return { content: [{ type: 'text', text: await action(getClient()) }] };
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return { content: [{ type: 'text', text: message }], isError: true };
-  }
-};
+const errorResult = (error: unknown): CallToolResult => ({
+  content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }],
+  isError: true,
+});
 
 const toJson = (value: unknown): string => JSON.stringify(value, null, 2);
 
-const listResult = (items: unknown[], complete: boolean, noun: string): string =>
-  complete ? toJson(items) : `${toJson(items)}\n\n[first ${MAX_LIST_ITEMS} ${noun} only; the rest were not fetched]`;
+const runTextTool = async (action: (client: DocmostClient) => Promise<string>): Promise<CallToolResult> => {
+  try {
+    return { content: [{ type: 'text', text: await action(getClient()) }] };
+  } catch (error) {
+    return errorResult(error);
+  }
+};
+
+const runTool = async <Schema extends z.ZodType<unknown, Record<string, unknown>> = never>(
+  action: (client: DocmostClient) => Promise<z.input<Schema>>,
+  toText: (data: z.input<Schema>) => string = toJson,
+): Promise<CallToolResult> => {
+  try {
+    const data = await action(getClient());
+    return { content: [{ type: 'text', text: toText(data) }], structuredContent: data };
+  } catch (error) {
+    return errorResult(error);
+  }
+};
 
 const summarizePage = (client: DocmostClient, page: DocmostPage) => ({
   id: page.id,
@@ -198,6 +212,234 @@ const exportAnnotations = {
   openWorldHint: true,
 };
 
+const nextCursorOutput = z
+  .string()
+  .nullable()
+  .describe('Pass as cursor to fetch the next results; null when there are no more.');
+
+const liveMergeOutput = z.boolean().describe('Whether the change went into the live document that open editors share.');
+
+const liveMergeSkippedOutput = z.string().optional().describe('Why the live document was not used.');
+
+const spaceOutput = spaceSchema.loose();
+
+const memberOutput = z.looseObject({
+  id: z.string(),
+  name: z.string().nullable(),
+  email: z.string().nullable(),
+  role: z.string().nullable(),
+});
+
+const workspaceOutput = z.looseObject({
+  workspace: z.looseObject({ id: z.string(), name: z.string().nullable(), memberCount: z.number().nullable() }),
+  account: memberOutput,
+  spaces: z.array(spaceOutput),
+  note: z.string().optional().describe('Set when the list of spaces was cut short.'),
+});
+
+const memberListOutput = z.looseObject({ members: z.array(memberOutput), nextCursor: nextCursorOutput });
+
+const pageListOutput = z.looseObject({
+  pages: z.array(
+    z.looseObject({
+      id: z.string(),
+      slugId: z.string(),
+      title: z.string().nullish(),
+      hasChildren: z.boolean(),
+      url: z.string(),
+      updatedAt: z.string().nullable(),
+    }),
+  ),
+  note: z.string().optional().describe('Set when the list of pages was cut short.'),
+});
+
+const foundPagesOutput = z.looseObject({
+  pages: z.array(
+    z.looseObject({
+      id: z.string(),
+      slugId: z.string().nullish(),
+      title: z.string().nullish(),
+      url: z.string().nullable(),
+      spaceId: z.string().nullish(),
+      space: z.string().nullish().describe('Space name.'),
+      parentPageId: z.string().nullish(),
+      updatedAt: z.string().nullish(),
+      lastUpdatedBy: z.string().nullish(),
+      highlight: z.string().nullish().describe('Matching text, from a query search.'),
+      deletedAt: z.string().nullish(),
+      deletedBy: z.string().nullish(),
+    }),
+  ),
+  nextCursor: nextCursorOutput,
+});
+
+const pageHistoryOutput = z.looseObject({
+  revisions: z.array(
+    z.looseObject({
+      historyId: z.string(),
+      title: z.string().nullable(),
+      author: z.string().nullable(),
+      contributors: z.array(z.string()),
+      createdAt: z.string(),
+    }),
+  ),
+  nextCursor: nextCursorOutput,
+});
+
+const linkedPagesOutput = z.looseObject({
+  pages: z.array(
+    z.looseObject({
+      id: z.string(),
+      slugId: z.string(),
+      title: z.string().nullable(),
+      spaceId: z.string().nullable(),
+      space: z.string().nullable().describe('Space name.'),
+      updatedAt: z.string().nullable(),
+      url: z.string(),
+    }),
+  ),
+  nextCursor: nextCursorOutput,
+});
+
+const pageOutput = z.looseObject({
+  id: z.string(),
+  slugId: z.string(),
+  title: z.string().nullish(),
+  spaceId: z.string(),
+  parentPageId: z.string().nullable(),
+  url: z.string(),
+  updatedAt: z
+    .string()
+    .nullable()
+    .describe('When the page was last saved; null after a live edit, which Docmost saves later.'),
+});
+
+const updatedPageOutput = pageOutput.partial().extend({
+  labels: z.array(z.string()).optional().describe("The page's labels after a label change."),
+  section: z.string().optional().describe('Heading of the section that was changed.'),
+  operation: z.enum(['replace', 'append', 'prepend', 'delete']).optional(),
+  blocksRemoved: z.number().optional(),
+  blocksAdded: z.number().optional(),
+  commentHighlightsRemoved: z.number().optional(),
+  liveMerge: liveMergeOutput.optional(),
+  liveMergeSkipped: liveMergeSkippedOutput,
+});
+
+const replacedTextOutput = pageOutput.extend({
+  replacements: z.number(),
+  editedInPlace: z.boolean().describe('false when the whole body was rewritten from Markdown.'),
+  liveMerge: liveMergeOutput,
+  liveMergeSkipped: liveMergeSkippedOutput,
+});
+
+const movedPageOutput = pageOutput.extend({
+  subpagesCopied: z.number().optional(),
+  moveFailed: z.string().optional().describe('Set when the copy was made but not moved under the parent page.'),
+});
+
+const deletedPageOutput = pageOutput.extend({ inTrash: z.boolean(), note: z.string().optional() });
+
+const restoredPageOutput = pageOutput.extend({
+  note: z.string().optional(),
+  restoredFrom: z
+    .looseObject({ historyId: z.string(), createdAt: z.string(), author: z.string().nullable() })
+    .optional(),
+  commentHighlightsRemoved: z.number().optional(),
+  typingCheckSkipped: z.string().optional().describe('Why open editors were not checked for unsaved typing.'),
+});
+
+const commentOutput = z.looseObject({
+  id: z.string(),
+  author: z.string().nullable(),
+  createdAt: z.string(),
+  text: z.string(),
+});
+
+const commentThreadsOutput = z.looseObject({
+  threads: z.array(
+    commentOutput.extend({
+      quote: z.string().nullable().describe('Page text the thread is attached to.'),
+      resolved: z.boolean(),
+      replies: z.array(commentOutput),
+    }),
+  ),
+});
+
+const createdCommentOutput = z.looseObject({
+  id: z.string(),
+  pageId: z.string(),
+  type: z.string().describe('page, inline or reply.'),
+  threadId: z.string().optional(),
+  note: z.string().optional(),
+  anchored: z.boolean().optional().describe("Whether the quote's highlight appeared on the page."),
+  anchorMissing: z.string().optional(),
+});
+
+const updatedCommentOutput = z.looseObject({
+  id: z.string(),
+  threadId: z.string().optional(),
+  resolved: z.boolean().optional(),
+  highlightUpdated: z.boolean().optional(),
+  highlightLeft: z.string().optional().describe("Why the comment's highlight on the page was left as it was."),
+});
+
+const deletedCommentOutput = z.looseObject({
+  deleted: z.array(z.string()).describe('Ids of the deleted comments.'),
+  highlightRemoved: z.boolean().optional(),
+  highlightLeft: z.string().optional().describe("Why the comment's highlight is still on the page."),
+});
+
+const uploadedAttachmentOutput = z.looseObject({
+  id: z.string(),
+  fileName: z.string(),
+  mimeType: z.string(),
+  size: z.number().describe('Size in bytes.'),
+  url: z.string(),
+  markdown: z.string().describe('Markdown image or link to place in a page.'),
+});
+
+const attachmentListOutput = z.looseObject({
+  attachments: z.array(
+    z.looseObject({
+      id: z.string(),
+      fileName: z.string(),
+      mimeType: z.string().nullable(),
+      size: z.number().nullable().describe('Size in bytes.'),
+      createdAt: z.string().nullable(),
+      creator: z.string().nullable(),
+      url: z.string(),
+    }),
+  ),
+  nextCursor: nextCursorOutput,
+});
+
+const deletedAttachmentOutput = z.looseObject({ id: z.string(), deleted: z.boolean() });
+
+const exportedPagesOutput = z.looseObject({
+  path: z.string().describe('Where the file was saved.'),
+  bytes: z.number(),
+  format: exportFormatSchema,
+  includesChildren: z.boolean().optional(),
+});
+
+const importedPagesOutput = z.looseObject({
+  pages: z
+    .array(
+      z.looseObject({
+        id: z.string(),
+        title: z.string().nullable(),
+        url: z.string(),
+        children: z.number().describe('Number of direct subpages.'),
+      }),
+    )
+    .optional(),
+  movedUnder: z.string().optional().describe('Id of the page the imported pages were moved under.'),
+  moved: z.boolean().optional(),
+  moveFailed: z.string().optional(),
+  fileTaskId: z.string().optional(),
+  stillImporting: z.string().optional().describe('Set when Docmost had not finished the import in time.'),
+});
+
 const readCurrentPage = async (client: DocmostClient, pageId: string) => {
   const page = await client.getPage(pageId);
   const [labels, path] = await Promise.all([
@@ -265,17 +507,18 @@ const createServer = (): McpServer => {
       description:
         'Returns the workspace with its member count, the account this server is signed in as with its email and role, and the spaces that account can see with the space ids the other tools take.',
       inputSchema: {},
+      outputSchema: workspaceOutput,
       annotations: readOnlyAnnotations,
     },
     () =>
-      runTool(async (client) => {
+      runTool<typeof workspaceOutput>(async (client) => {
         const [{ user, workspace }, spaces] = await Promise.all([client.getCurrentUser(), client.listSpaces()]);
-        return toJson({
+        return {
           workspace: { id: workspace.id, name: workspace.name ?? null, memberCount: workspace.memberCount ?? null },
           account: { id: user.id, name: user.name ?? null, email: user.email ?? null, role: user.role ?? null },
           spaces: spaces.items,
           ...(spaces.complete ? {} : { note: `first ${MAX_LIST_ITEMS} spaces only; the rest were not fetched` }),
-        });
+        };
       }),
   );
 
@@ -290,12 +533,13 @@ const createServer = (): McpServer => {
         limit: listLimitSchema,
         cursor: cursorSchema,
       },
+      outputSchema: memberListOutput,
       annotations: readOnlyAnnotations,
     },
     ({ query, limit, cursor }) =>
-      runTool(async (client) => {
+      runTool<typeof memberListOutput>(async (client) => {
         const { items, nextCursor } = await client.listWorkspaceMembers(query, limit ?? 20, cursor);
-        return toJson({
+        return {
           members: items.map((member) => ({
             id: member.id,
             name: member.name ?? null,
@@ -303,7 +547,7 @@ const createServer = (): McpServer => {
             role: member.role ?? null,
           })),
           nextCursor,
-        });
+        };
       }),
   );
 
@@ -318,10 +562,11 @@ const createServer = (): McpServer => {
         slug: spaceSlugSchema,
         description: z.string().optional().describe('Short description shown in the space list.'),
       },
+      outputSchema: spaceOutput,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
     ({ name, slug, description }) =>
-      runTool(async (client) => toJson(await client.createSpace({ name, slug, description }))),
+      runTool<typeof spaceOutput>((client) => client.createSpace({ name, slug, description })),
   );
 
   server.registerTool(
@@ -336,14 +581,15 @@ const createServer = (): McpServer => {
         slug: spaceSlugSchema.optional(),
         description: z.string().optional().describe('New description; an empty string clears it.'),
       },
+      outputSchema: spaceOutput,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
     ({ spaceId, name, slug, description }) =>
-      runTool(async (client) => {
+      runTool<typeof spaceOutput>(async (client) => {
         if (name === undefined && slug === undefined && description === undefined) {
           throw new Error('Provide at least one of name, slug or description.');
         }
-        return toJson(await client.updateSpace({ spaceId, name, slug, description }));
+        return client.updateSpace({ spaceId, name, slug, description });
       }),
   );
 
@@ -357,29 +603,32 @@ const createServer = (): McpServer => {
         spaceId: z.string().optional().describe('Space id from get_workspace; lists the root pages of that space.'),
         parentPageId: pageReferenceSchema.optional().describe('Lists the direct children of this page instead.'),
       },
+      outputSchema: pageListOutput,
       annotations: readOnlyAnnotations,
     },
     ({ spaceId, parentPageId }) =>
-      runTool(async (client) => {
-        if (!spaceId && !parentPageId) {
-          throw new Error('Provide spaceId or parentPageId; find_pages lists recently updated pages.');
-        }
-        const { items, complete } = await client.listChildPages(
-          parentPageId ? { parentPageId } : { spaceId: spaceId ?? '' },
-        );
-        return listResult(
-          items.map((page) => ({
-            id: page.id,
-            slugId: page.slugId,
-            title: page.title,
-            hasChildren: page.hasChildren ?? false,
-            url: client.pageUrl(page.slugId),
-            updatedAt: page.updatedAt ?? null,
-          })),
-          complete,
-          'pages',
-        );
-      }),
+      runTool<typeof pageListOutput>(
+        async (client) => {
+          if (!spaceId && !parentPageId) {
+            throw new Error('Provide spaceId or parentPageId; find_pages lists recently updated pages.');
+          }
+          const { items, complete } = await client.listChildPages(
+            parentPageId ? { parentPageId } : { spaceId: spaceId ?? '' },
+          );
+          return {
+            pages: items.map((page) => ({
+              id: page.id,
+              slugId: page.slugId,
+              title: page.title,
+              hasChildren: page.hasChildren ?? false,
+              url: client.pageUrl(page.slugId),
+              updatedAt: page.updatedAt ?? null,
+            })),
+            ...(complete ? {} : { note: `first ${MAX_LIST_ITEMS} pages only; the rest were not fetched` }),
+          };
+        },
+        ({ pages, note }) => (note === undefined ? toJson(pages) : `${toJson(pages)}\n\n[${note}]`),
+      ),
   );
 
   server.registerTool(
@@ -409,10 +658,11 @@ const createServer = (): McpServer => {
         limit: listLimitSchema,
         cursor: cursorSchema,
       },
+      outputSchema: foundPagesOutput,
       annotations: readOnlyAnnotations,
     },
     ({ query, label, inTrash, spaceId, limit, cursor }) =>
-      runTool(async (client) => {
+      runTool<typeof foundPagesOutput>(async (client) => {
         if ([query !== undefined, label !== undefined, inTrash === true].filter(Boolean).length > 1) {
           throw new Error('Pass one of query, label or inTrash; Docmost cannot combine them in one search.');
         }
@@ -423,7 +673,7 @@ const createServer = (): McpServer => {
           }
           const start = cursor === undefined ? 0 : Number(cursor);
           const results = await client.searchPages(query, spaceId, pageSize, start);
-          return toJson({
+          return {
             pages: results.map((result) => ({
               id: result.id,
               slugId: result.slugId,
@@ -435,18 +685,18 @@ const createServer = (): McpServer => {
               updatedAt: result.updatedAt ?? null,
             })),
             nextCursor: results.length < pageSize ? null : String(start + pageSize),
-          });
+          };
         }
         if (label !== undefined) {
           const { items, nextCursor } = await client.findPagesByLabel(label, spaceId, pageSize, cursor);
-          return toJson({ pages: items.map((page) => summarizeLinkedPage(client, page)), nextCursor });
+          return { pages: items.map((page) => summarizeLinkedPage(client, page)), nextCursor };
         }
         if (inTrash) {
           if (!spaceId) {
             throw new Error('inTrash needs spaceId, since each space has its own trash.');
           }
           const { items, nextCursor } = await client.listTrash(spaceId, pageSize, cursor);
-          return toJson({
+          return {
             pages: items.map((page) => ({
               id: page.id,
               slugId: page.slugId,
@@ -457,10 +707,10 @@ const createServer = (): McpServer => {
               url: client.pageUrl(page.slugId),
             })),
             nextCursor,
-          });
+          };
         }
         const { items, nextCursor } = await client.listRecentPages(spaceId, pageSize, cursor);
-        return toJson({
+        return {
           pages: items.map((page) => ({
             id: page.id,
             slugId: page.slugId,
@@ -473,7 +723,7 @@ const createServer = (): McpServer => {
             url: client.pageUrl(page.slugId),
           })),
           nextCursor,
-        });
+        };
       }),
   );
 
@@ -520,7 +770,7 @@ const createServer = (): McpServer => {
       annotations: readOnlyAnnotations,
     },
     ({ pageId, historyId, offset, limit, section, outline }) =>
-      runTool(async (client) => {
+      runTextTool(async (client) => {
         if (outline && section !== undefined) {
           throw new Error('Pass outline or section, not both.');
         }
@@ -565,12 +815,13 @@ const createServer = (): McpServer => {
       description:
         "Lists a page's saved revisions, newest first and paged by cursor, with each revision's id, title, author, contributors and time; pass an id to get_page to read that revision or to restore_page to put it back.",
       inputSchema: { pageId: pageReferenceSchema, limit: listLimitSchema, cursor: cursorSchema },
+      outputSchema: pageHistoryOutput,
       annotations: readOnlyAnnotations,
     },
     ({ pageId, limit, cursor }) =>
-      runTool(async (client) => {
+      runTool<typeof pageHistoryOutput>(async (client) => {
         const { items, nextCursor } = await client.listPageHistory(pageId, limit ?? 20, cursor);
-        return toJson({
+        return {
           revisions: items.map((revision) => ({
             historyId: revision.id,
             title: revision.title ?? null,
@@ -581,7 +832,7 @@ const createServer = (): McpServer => {
             createdAt: revision.createdAt,
           })),
           nextCursor,
-        });
+        };
       }),
   );
 
@@ -599,12 +850,13 @@ const createServer = (): McpServer => {
         limit: listLimitSchema,
         cursor: cursorSchema,
       },
+      outputSchema: linkedPagesOutput,
       annotations: readOnlyAnnotations,
     },
     ({ pageId, direction, limit, cursor }) =>
-      runTool(async (client) => {
+      runTool<typeof linkedPagesOutput>(async (client) => {
         const { items, nextCursor } = await client.listBacklinks(pageId, direction, limit ?? 20, cursor);
-        return toJson({ pages: items.map((page) => summarizeLinkedPage(client, page)), nextCursor });
+        return { pages: items.map((page) => summarizeLinkedPage(client, page)), nextCursor };
       }),
   );
 
@@ -623,11 +875,12 @@ const createServer = (): McpServer => {
           .describe('Create the page under this page instead of at the space root.'),
         icon: z.string().optional().describe('Optional emoji shown next to the title.'),
       },
+      outputSchema: pageOutput,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
     ({ title, markdown, spaceId, parentPageId, icon }) =>
-      runTool(async (client) =>
-        toJson(summarizePage(client, await client.createPage({ title, markdown, spaceId, parentPageId, icon }))),
+      runTool<typeof pageOutput>(async (client) =>
+        summarizePage(client, await client.createPage({ title, markdown, spaceId, parentPageId, icon })),
       ),
   );
 
@@ -679,17 +932,18 @@ const createServer = (): McpServer => {
           .optional()
           .describe('Label names to remove; each must already be on the page.'),
       },
+      outputSchema: updatedPageOutput,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
     ({ pageId, markdown, operation, heading, title, icon, expectedUpdatedAt, addLabels, removeLabels }) =>
-      runTool(async (client) => {
+      runTool<typeof updatedPageOutput>(async (client) => {
         if (addLabels !== undefined || removeLabels !== undefined) {
           if ([markdown, operation, heading, title, icon, expectedUpdatedAt].some((value) => value !== undefined)) {
             throw new Error(
               'Change labels in a separate update_page call with only pageId, addLabels and removeLabels. Nothing changed.',
             );
           }
-          return toJson({ labels: await client.updatePageLabels({ pageId, add: addLabels, remove: removeLabels }) });
+          return { labels: await client.updatePageLabels({ pageId, add: addLabels, remove: removeLabels }) };
         }
         if (heading === undefined) {
           if (operation === 'delete') {
@@ -706,7 +960,7 @@ const createServer = (): McpServer => {
             icon,
             expectedUpdatedAt,
           });
-          return toJson(summarizePage(client, updatedPage));
+          return summarizePage(client, updatedPage);
         }
         const sectionOperation = operation ?? 'replace';
         if (sectionOperation === 'delete' && markdown !== undefined) {
@@ -725,7 +979,7 @@ const createServer = (): McpServer => {
           markdown,
           expectedUpdatedAt,
         });
-        return toJson({ ...summarizePage(client, page), ...result });
+        return { ...summarizePage(client, page), ...result };
       }),
   );
 
@@ -744,17 +998,18 @@ const createServer = (): McpServer => {
         newText: z.string().describe('Replacement Markdown; an empty string deletes oldText.'),
         replaceAll: z.boolean().optional().describe('Replace every occurrence of oldText; defaults to false.'),
       },
+      outputSchema: replacedTextOutput,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
     ({ pageId, oldText, newText, replaceAll }) =>
-      runTool(async (client) => {
+      runTool<typeof replacedTextOutput>(async (client) => {
         const { page, ...result } = await client.editPage({
           pageId,
           oldText,
           newText,
           replaceAll: replaceAll ?? false,
         });
-        return toJson({ ...summarizePage(client, page), ...result });
+        return { ...summarizePage(client, page), ...result };
       }),
   );
 
@@ -782,18 +1037,19 @@ const createServer = (): McpServer => {
             'Copy instead of moving; with no parentPageId or spaceId the copy goes next to the original as "Copy of" its title.',
           ),
       },
+      outputSchema: movedPageOutput,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
     ({ pageId, parentPageId, spaceId, copy }) =>
-      runTool(async (client) => {
+      runTool<typeof movedPageOutput>(async (client) => {
         if (copy) {
           const { page, ...result } = await client.duplicatePage({ pageId, parentPageId, spaceId });
-          return toJson({ ...summarizePage(client, page), ...result });
+          return { ...summarizePage(client, page), ...result };
         }
         if (!parentPageId && !spaceId) {
           throw new Error('Provide parentPageId or spaceId.');
         }
-        return toJson(summarizePage(client, await client.movePage({ pageId, parentPageId, spaceId })));
+        return summarizePage(client, await client.movePage({ pageId, parentPageId, spaceId }));
       }),
   );
 
@@ -804,16 +1060,17 @@ const createServer = (): McpServer => {
       description:
         "Moves a page and its subpages to the space's trash, from which they can be restored, and never deletes anything permanently.",
       inputSchema: { pageId: pageReferenceSchema },
+      outputSchema: deletedPageOutput,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
     ({ pageId }) =>
-      runTool(async (client) => {
+      runTool<typeof deletedPageOutput>(async (client) => {
         const { page, alreadyInTrash } = await client.deletePage(pageId);
-        return toJson({
+        return {
           ...summarizePage(client, page),
           inTrash: true,
           ...(alreadyInTrash ? { note: 'The page was already in the trash.' } : {}),
-        });
+        };
       }),
   );
 
@@ -837,28 +1094,29 @@ const createServer = (): McpServer => {
           .optional()
           .describe('updatedAt from your last get_page; a revision restore is refused if the page changed since.'),
       },
+      outputSchema: restoredPageOutput,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
     ({ pageId, historyId, expectedUpdatedAt }) =>
-      runTool(async (client) => {
+      runTool<typeof restoredPageOutput>(async (client) => {
         if (historyId === undefined) {
           if (expectedUpdatedAt !== undefined) {
             throw new Error('expectedUpdatedAt applies to a revision restore; pass historyId with it.');
           }
           const { page, movedToSpaceRoot } = await client.restorePage(pageId);
-          return toJson({
+          return {
             ...summarizePage(client, page),
             ...(movedToSpaceRoot
               ? { note: 'Restored to the space root because its parent page is still in the trash.' }
               : {}),
-          });
+          };
         }
         const { page, revision, ...result } = await client.restorePageRevision({
           pageId,
           historyId,
           expectedUpdatedAt,
         });
-        return toJson({
+        return {
           ...summarizePage(client, page),
           restoredFrom: {
             historyId: revision.id,
@@ -866,7 +1124,7 @@ const createServer = (): McpServer => {
             author: revision.lastUpdatedBy?.name ?? null,
           },
           ...result,
-        });
+        };
       }),
   );
 
@@ -880,10 +1138,13 @@ const createServer = (): McpServer => {
         pageId: pageReferenceSchema,
         includeResolved: z.boolean().optional().describe('Include resolved threads too; defaults to false.'),
       },
+      outputSchema: commentThreadsOutput,
       annotations: readOnlyAnnotations,
     },
     ({ pageId, includeResolved }) =>
-      runTool(async (client) => toJson({ threads: await client.listComments(pageId, includeResolved ?? false) })),
+      runTool<typeof commentThreadsOutput>(async (client) => ({
+        threads: await client.listComments(pageId, includeResolved ?? false),
+      })),
   );
 
   server.registerTool(
@@ -906,30 +1167,31 @@ const createServer = (): McpServer => {
           .optional()
           .describe("Reply in this comment's thread; a reply's id posts under the thread's top comment."),
       },
+      outputSchema: createdCommentOutput,
       annotations: commentWriteAnnotations,
     },
     ({ pageId, text, quote, parentCommentId }) =>
-      runTool(async (client) => {
+      runTool<typeof createdCommentOutput>(async (client) => {
         if (parentCommentId !== undefined) {
           if (quote !== undefined) {
             throw new Error('A reply belongs to its thread, so it takes no quote. Nothing was posted.');
           }
           const { reply, threadId, postedToThread } = await client.replyToComment(pageId, parentCommentId, text);
-          return toJson({
+          return {
             id: reply.id,
             pageId: reply.pageId,
             type: 'reply',
             threadId,
             ...(postedToThread ? { note: `Posted in thread ${threadId}, since replies are one level deep.` } : {}),
-          });
+          };
         }
         const { comment, ...anchoring } = await client.addComment({ pageId, text, quote });
-        return toJson({
+        return {
           id: comment.id,
           pageId: comment.pageId,
           type: comment.type ?? (quote ? 'inline' : 'page'),
           ...anchoring,
-        });
+        };
       }),
   );
 
@@ -944,21 +1206,20 @@ const createServer = (): McpServer => {
         text: commentTextSchema.optional(),
         resolved: z.boolean().optional().describe('true resolves the thread and false reopens it.'),
       },
+      outputSchema: updatedCommentOutput,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
     ({ commentId, text, resolved }) =>
-      runTool(async (client) => {
+      runTool<typeof updatedCommentOutput>(async (client) => {
         if (text === undefined && resolved === undefined) {
           throw new Error('Provide text or resolved. Nothing changed.');
         }
         if (text !== undefined && resolved !== undefined) {
           throw new Error('Change the text and resolve the thread in separate calls. Nothing changed.');
         }
-        return toJson(
-          text === undefined
-            ? await client.resolveComment(commentId, resolved ?? true)
-            : await client.editComment(commentId, text),
-        );
+        return text === undefined
+          ? client.resolveComment(commentId, resolved ?? true)
+          : client.editComment(commentId, text);
       }),
   );
 
@@ -977,10 +1238,11 @@ const createServer = (): McpServer => {
             "Also delete the comment's replies, which Docmost requires for a thread's top comment; defaults to false.",
           ),
       },
+      outputSchema: deletedCommentOutput,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
     ({ commentId, deleteReplies }) =>
-      runTool(async (client) => toJson(await client.deleteComment(commentId, deleteReplies ?? false))),
+      runTool<typeof deletedCommentOutput>((client) => client.deleteComment(commentId, deleteReplies ?? false)),
   );
 
   server.registerTool(
@@ -1001,10 +1263,11 @@ const createServer = (): McpServer => {
           .optional()
           .describe('Alt text for an image, or link text for another file; defaults to the file name.'),
       },
+      outputSchema: uploadedAttachmentOutput,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
     ({ pageId, filePath, altText }) =>
-      runTool(async (client) => toJson(await client.uploadAttachment({ pageId, filePath, altText }))),
+      runTool<typeof uploadedAttachmentOutput>((client) => client.uploadAttachment({ pageId, filePath, altText })),
   );
 
   server.registerTool(
@@ -1014,10 +1277,11 @@ const createServer = (): McpServer => {
       description:
         "Lists the files and images uploaded to a page, newest first, with each file's id, name, type, size, uploader and URL.",
       inputSchema: { pageId: pageReferenceSchema, limit: listLimitSchema, cursor: cursorSchema },
+      outputSchema: attachmentListOutput,
       annotations: readOnlyAnnotations,
     },
     ({ pageId, limit, cursor }) =>
-      runTool(async (client) => toJson(await client.listAttachments(pageId, limit ?? 20, cursor))),
+      runTool<typeof attachmentListOutput>((client) => client.listAttachments(pageId, limit ?? 20, cursor)),
   );
 
   server.registerTool(
@@ -1027,9 +1291,10 @@ const createServer = (): McpServer => {
       description:
         'Permanently deletes a file or image uploaded to a page, which needs space admin rights, leaving a broken image or link wherever the page still shows it.',
       inputSchema: { attachmentId: z.string().min(1).describe('Attachment id from list_attachments.') },
+      outputSchema: deletedAttachmentOutput,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    ({ attachmentId }) => runTool(async (client) => toJson(await client.deleteAttachment(attachmentId))),
+    ({ attachmentId }) => runTool<typeof deletedAttachmentOutput>((client) => client.deleteAttachment(attachmentId)),
   );
 
   server.registerTool(
@@ -1053,10 +1318,11 @@ const createServer = (): McpServer => {
         outputPath: outputPathSchema,
         overwrite: overwriteSchema,
       },
+      outputSchema: exportedPagesOutput,
       annotations: exportAnnotations,
     },
     ({ pageId, spaceId, format, includeChildren, includeAttachments, outputPath, overwrite }) =>
-      runTool(async (client) => {
+      runTool<typeof exportedPagesOutput>(async (client) => {
         if ((pageId === undefined) === (spaceId === undefined)) {
           throw new Error('Give pageId to export a page or spaceId to export a space, not both or neither.');
         }
@@ -1064,18 +1330,16 @@ const createServer = (): McpServer => {
           if (includeChildren !== undefined) {
             throw new Error('A space export always includes every page; drop includeChildren.');
           }
-          return toJson(await client.exportSpace({ spaceId, format, includeAttachments, outputPath, overwrite }));
+          return client.exportSpace({ spaceId, format, includeAttachments, outputPath, overwrite });
         }
-        return toJson(
-          await client.exportPage({
-            pageId: pageId ?? '',
-            format,
-            includeChildren,
-            includeAttachments,
-            outputPath,
-            overwrite,
-          }),
-        );
+        return client.exportPage({
+          pageId: pageId ?? '',
+          format,
+          includeChildren,
+          includeAttachments,
+          outputPath,
+          overwrite,
+        });
       }),
   );
 
@@ -1098,10 +1362,11 @@ const createServer = (): McpServer => {
           .describe('Space id from get_workspace; may be omitted when parentPageId is given.'),
         parentPageId: pageReferenceSchema.optional().describe('Put the imported pages under this page.'),
       },
+      outputSchema: importedPagesOutput,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
     ({ path, spaceId, parentPageId }) =>
-      runTool(async (client) => toJson(await client.importFiles({ path, spaceId, parentPageId }))),
+      runTool<typeof importedPagesOutput>((client) => client.importFiles({ path, spaceId, parentPageId })),
   );
   return server;
 };
