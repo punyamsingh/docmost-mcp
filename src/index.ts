@@ -332,6 +332,14 @@ const replacedTextOutput = pageOutput.extend({
   liveMergeSkipped: liveMergeSkippedOutput,
 });
 
+const addedTableRowsOutput = pageOutput.extend({
+  table: z.number().describe('Which table the rows went into, counting from 1.'),
+  rowsAdded: z.number(),
+  columns: z.number(),
+  liveMerge: liveMergeOutput,
+  liveMergeSkipped: liveMergeSkippedOutput,
+});
+
 const movedPageOutput = pageOutput.extend({
   subpagesCopied: z.number().optional(),
   moveFailed: z.string().optional().describe('Set when the copy was made but not moved under the parent page.'),
@@ -1014,6 +1022,49 @@ const createServer = (): McpServer => {
   );
 
   server.registerTool(
+    'add_table_rows',
+    {
+      title: 'Add rows to a table in a Docmost page',
+      description:
+        'Adds rows to the end or the top of a table in a page, merging with anyone editing and keeping the rest of the page, including dates, mentions and comments, as it is; cells take inline Markdown and dates written as <time data-type="date" datetime="YYYY-MM-DD"></time>.',
+      inputSchema: {
+        pageId: pageReferenceSchema,
+        rows: z
+          .array(z.array(z.string()).min(1))
+          .min(1)
+          .max(500)
+          .describe(
+            "Rows to add, each an array with one inline Markdown string per column, in the table's column order.",
+          ),
+        table: z
+          .number()
+          .int()
+          .min(1)
+          .optional()
+          .describe(
+            'Which table, counting from 1 among the top-level tables of the page or of the heading section; needed when there are several.',
+          ),
+        heading: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Look for the table in this heading's section; text ignoring case and any leading #."),
+        position: z
+          .enum(['start', 'end'])
+          .optional()
+          .describe('end (the default) adds after the last row; start adds right below the header row.'),
+      },
+      outputSchema: addedTableRowsOutput,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    },
+    ({ pageId, rows, table, heading, position }) =>
+      runTool<typeof addedTableRowsOutput>(async (client) => {
+        const { page, ...result } = await client.addTableRows({ pageId, rows, table, heading, position });
+        return { ...summarizePage(client, page), ...result };
+      }),
+  );
+
+  server.registerTool(
     'move_page',
     {
       title: 'Move or copy a Docmost page',
@@ -1250,13 +1301,24 @@ const createServer = (): McpServer => {
     {
       title: 'Upload a file to a Docmost page',
       description:
-        'Uploads a local image or file of up to 50 MB to a page and returns its URL and a Markdown image or link to place in the page with replace_page_text or update_page.',
+        'Uploads an image or file of up to 50 MB to a page, read from filePath on the machine running this server or given as fileName and base64 content, and returns its URL and a Markdown image or link to place in the page with replace_page_text or update_page.',
       inputSchema: {
         pageId: pageReferenceSchema,
         filePath: z
           .string()
           .min(1)
-          .describe('Path to the file on the machine running this server; ~ means the home directory.'),
+          .optional()
+          .describe(
+            'Path to the file on the machine running this server; ~ means the home directory. Omit when passing content.',
+          ),
+        fileName: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            'Name for the uploaded file, such as letter.pdf, whose extension sets its type; needed with content.',
+          ),
+        content: z.string().min(1).optional().describe("The file's bytes as base64, instead of filePath."),
         altText: z
           .string()
           .min(1)
@@ -1266,8 +1328,19 @@ const createServer = (): McpServer => {
       outputSchema: uploadedAttachmentOutput,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    ({ pageId, filePath, altText }) =>
-      runTool<typeof uploadedAttachmentOutput>((client) => client.uploadAttachment({ pageId, filePath, altText })),
+    ({ pageId, filePath, fileName, content, altText }) =>
+      runTool<typeof uploadedAttachmentOutput>((client) => {
+        if (filePath !== undefined) {
+          if (fileName !== undefined || content !== undefined) {
+            throw new Error('Pass either filePath, or fileName with content, not both. Nothing was uploaded.');
+          }
+          return client.uploadAttachment({ pageId, filePath, altText });
+        }
+        if (fileName === undefined || content === undefined) {
+          throw new Error('Pass filePath, or fileName with content. Nothing was uploaded.');
+        }
+        return client.uploadAttachment({ pageId, fileName, content, altText });
+      }),
   );
 
   server.registerTool(

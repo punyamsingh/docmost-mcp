@@ -4,6 +4,8 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { isLoopbackHost, type HttpConfig } from './config.js';
 
+const MAX_REQUEST_BODY_BYTES = 72 * 1024 * 1024;
+
 const digest = (value: string) => createHash('sha256').update(value).digest();
 
 const isAuthorized = (request: IncomingMessage, token: string | undefined) =>
@@ -31,6 +33,8 @@ export const startHttpServer = async (createServer: () => McpServer, config: Htt
     const transport = new StreamableHTTPServerTransport({
       enableDnsRebindingProtection: allowedHosts.length > 0,
       allowedHosts,
+      // upload_attachment carries a file of up to 50 MB as base64, which grows it by a third.
+      maxRequestBodySize: MAX_REQUEST_BODY_BYTES,
     });
     response.on('close', () => {
       void transport.close();

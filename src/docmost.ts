@@ -682,6 +682,9 @@ const inlineMarkdown = (nodes: EditorNode[]): string =>
       if (node.type === 'mathInline') {
         return `$${stringAttr(node, 'text')}$`;
       }
+      if (node.type === 'date') {
+        return `<time data-type="date" datetime="${stringAttr(node, 'date')}"></time>`;
+      }
       if (node.type !== 'text') {
         return inlineMarkdown(node.content ?? []);
       }
@@ -879,6 +882,14 @@ const EMPHASIS: [string, string][] = [
   ['_', 'italic'],
 ];
 
+// Docmost's date element, written in Markdown as <time data-type="date" datetime="YYYY-MM-DD"></time>.
+const DATE_ELEMENT = /^<time\s+data-type="date"\s+datetime="(\d{4}-\d{2}-\d{2})"\s*>\s*<\/time>/;
+
+const isCalendarDate = (value: string): boolean => {
+  const day = new Date(value);
+  return Number.isFinite(day.getTime()) && day.toISOString().slice(0, 10) === value;
+};
+
 const parseInline = (text: string, marks: EditorMark[] = []): EditorNode[] => {
   const nodes: EditorNode[] = [];
   let buffer = '';
@@ -942,6 +953,13 @@ const parseInline = (text: string, marks: EditorMark[] = []): EditorNode[] => {
       }
     }
     if (character === '<') {
+      const dateElement = DATE_ELEMENT.exec(text.slice(index));
+      if (dateElement?.[1] !== undefined && isCalendarDate(dateElement[1])) {
+        flush();
+        nodes.push({ type: 'date', attrs: { date: dateElement[1] } });
+        index += dateElement[0].length;
+        continue;
+      }
       const autolink = /^<(https?:\/\/[^\s<>]+|mailto:[^\s<>]+)>/.exec(text.slice(index));
       if (autolink?.[1] !== undefined) {
         flush();
@@ -1175,6 +1193,75 @@ export const findSectionBlocks = (document: EditorNode, heading: string) => {
   return { heading: match.block, text: match.text, body: blocks.slice(start + 1, next === -1 ? blocks.length : next) };
 };
 
+export type TableRowsPlan = {
+  table: EditorNode;
+  index: number;
+  rows: EditorNode[];
+  tableNumber: number;
+  columns: number;
+};
+
+/** Finds the table that new rows go into and builds the rows from inline Markdown cells. */
+export const planTableRows = (
+  document: EditorNode,
+  input: { rows: string[][]; table?: number; heading?: string; position?: 'start' | 'end' },
+): TableRowsPlan => {
+  const scope =
+    input.heading === undefined ? (document.content ?? []) : findSectionBlocks(document, input.heading).body;
+  const where = input.heading === undefined ? '' : ` under "${input.heading}"`;
+  const tables = scope.filter((block) => block.type === 'table');
+  if (tables.length === 0) {
+    throw new DocmostError(`The page has no table${where}. Nothing changed.`);
+  }
+  if (input.table === undefined && tables.length > 1) {
+    throw new DocmostError(
+      `The page has ${tables.length} tables${where}; pass table (1 to ${tables.length}) to choose one. Nothing changed.`,
+    );
+  }
+  const tableNumber = input.table ?? 1;
+  const table = tables[tableNumber - 1];
+  if (table === undefined) {
+    throw new DocmostError(`There is no table ${tableNumber}${where}; the page has ${tables.length}. Nothing changed.`);
+  }
+  const existingRows = table.content ?? [];
+  if (existingRows.some((row) => (row.content ?? []).some(isMergedCell))) {
+    throw new DocmostError(`Table ${tableNumber} has merged cells, so rows can't be added to it. Nothing changed.`);
+  }
+  const headerRow = existingRows[0];
+  const columns = headerRow?.content?.length ?? 0;
+  if (headerRow === undefined || columns === 0) {
+    throw new DocmostError(`Table ${tableNumber} has no columns. Nothing changed.`);
+  }
+  const columnNames = (headerRow.content ?? [])
+    .map((cell) => (cell.content ?? []).map((block) => inlineMarkdown(block.content ?? [])).join(' '))
+    .join(', ');
+  input.rows.forEach((cells, rowIndex) => {
+    if (cells.length !== columns) {
+      throw new DocmostError(
+        `Row ${rowIndex + 1} has ${cells.length} cells, but table ${tableNumber} has ${columns} columns (${columnNames}). Nothing changed.`,
+      );
+    }
+  });
+  const modelRow = existingRows.at(-1) ?? headerRow;
+  const rows = input.rows.map(
+    (cells): EditorNode => ({
+      type: 'tableRow',
+      content: cells.map((cell, columnIndex) => {
+        const content = parseInline(cell.replaceAll('\r\n', '\n').trim());
+        const colwidth = modelRow.content?.[columnIndex]?.attrs?.colwidth;
+        return {
+          type: 'tableCell',
+          attrs: { colspan: 1, rowspan: 1, ...(colwidth === undefined ? {} : { colwidth }) },
+          content: [{ type: 'paragraph', ...(content.length > 0 ? { content } : {}) }],
+        };
+      }),
+    }),
+  );
+  const hasHeaderRow = (headerRow.content ?? []).every((cell) => cell.type === 'tableHeader');
+  const index = input.position === 'start' ? (hasHeaderRow ? 1 : 0) : existingRows.length;
+  return { table, index, rows, tableNumber, columns };
+};
+
 export const markdownToBlocks = (markdown: string): EditorNode[] =>
   parseBlocks(markdown.replaceAll('\r\n', '\n').split('\n'));
 
@@ -1382,8 +1469,15 @@ export type UpdatePageLabelsInput = {
 
 export type UploadAttachmentInput = {
   pageId: string;
-  filePath: string;
   altText?: string;
+} & ({ filePath: string } | { fileName: string; content: string });
+
+export type AddTableRowsInput = {
+  pageId: string;
+  rows: string[][];
+  table?: number;
+  heading?: string;
+  position?: 'start' | 'end';
 };
 
 export type ExportFormat = 'markdown' | 'html';
@@ -2036,6 +2130,47 @@ export const createDocmostClient = (config: DocmostConfig) => {
     }
   };
 
+  const addTableRows = async (input: AddTableRowsInput) => {
+    if (input.rows.length === 0) {
+      throw new DocmostError('rows is empty. Nothing changed.');
+    }
+    const editorPage = await post('/pages/info', { pageId: normalizePageReference(input.pageId) }, editorPageSchema);
+    const attempt = await openLive(editorPage.id);
+    const live = 'live' in attempt ? attempt.live : undefined;
+    try {
+      const document = live?.document ?? editorPage.content ?? { type: 'doc' };
+      const plan = planTableRows(document, input);
+      const result = { table: plan.tableNumber, rowsAdded: plan.rows.length, columns: plan.columns };
+      const { content: _content, ...pageFields } = editorPage;
+      if (live !== undefined) {
+        try {
+          live.transact(() => live.insertChildren(plan.table, plan.index, plan.rows));
+          await live.confirm(LIVE_CONFIRM_TIMEOUT_MS);
+        } catch (error) {
+          throw error instanceof LiveUnconfirmedError ? new DocmostError(error.message) : error;
+        }
+        return { page: { ...pageFields, updatedAt: null, markdown: '' }, ...result, liveMerge: true };
+      }
+      const existingRows = plan.table.content ?? [];
+      plan.table.content = [...existingRows.slice(0, plan.index), ...plan.rows, ...existingRows.slice(plan.index)];
+      const page = toPage(
+        await post(
+          '/pages/update',
+          { pageId: editorPage.id, content: document, operation: 'replace', format: 'json' },
+          pageSchema,
+        ),
+      );
+      return {
+        page,
+        ...result,
+        liveMerge: false,
+        ...('skipped' in attempt ? { liveMergeSkipped: attempt.skipped } : {}),
+      };
+    } finally {
+      live?.close();
+    }
+  };
+
   const tooManyMatches = (count: number) =>
     new DocmostError(`oldText appears ${count} times; include more surrounding text or set replaceAll.`);
 
@@ -2509,8 +2644,30 @@ export const createDocmostClient = (config: DocmostConfig) => {
     return { fullPath, contents: await readFile(fullPath) };
   };
 
+  const decodeUploadContent = (fileName: string, content: string) => {
+    const name = basename(fileName.replaceAll('\\', '/'));
+    if (name === '' || name === '.' || name === '..') {
+      throw new DocmostError(`fileName "${fileName}" has no file name.`);
+    }
+    const base64 = content.replace(/\s+/g, '');
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(base64) || base64.length % 4 !== 0) {
+      throw new DocmostError('content is not base64.');
+    }
+    const contents = Buffer.from(base64, 'base64');
+    if (contents.byteLength === 0) {
+      throw new DocmostError('content is empty.');
+    }
+    if (contents.byteLength > MAX_UPLOAD_BYTES) {
+      throw new DocmostError(
+        `${name} is ${(contents.byteLength / 1024 / 1024).toFixed(1)} MB; uploads are limited to 50 MB.`,
+      );
+    }
+    return { fullPath: name, contents };
+  };
+
   const uploadAttachment = async (input: UploadAttachmentInput) => {
-    const { fullPath, contents } = await readUploadFile(input.filePath);
+    const { fullPath, contents } =
+      'filePath' in input ? await readUploadFile(input.filePath) : decodeUploadContent(input.fileName, input.content);
     const pageId = await resolvePageId(input.pageId);
     const contentType = contentTypeFor(fullPath);
     const form = new FormData();
@@ -2785,6 +2942,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
     updatePage,
     editPage,
     editSection,
+    addTableRows,
     movePage,
     deletePage,
     restorePage,

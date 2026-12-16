@@ -42,6 +42,7 @@ Docmost's official MCP server and API keys are part of its paid Enterprise editi
 | `create_page` | Creates a page from Markdown, at a space root or under a parent page |
 | `update_page` | Replaces, appends to or prepends to a page body, or with `heading` only that heading's section, which can also be deleted; can rename the page or change its icon; in a call of their own, adds and removes labels by name |
 | `replace_page_text` | Replaces an exact piece of text in a page, in place when it is plain text, leaving the rest of the page as it is |
+| `add_table_rows` | Adds rows to a table in a page, merging with anyone editing and leaving the rest of the page as it is |
 | `move_page` | Moves a page and its subpages under another page or to a space root, including into another space; with `copy`, copies them there without comments, or next to the original when no destination is given |
 | `delete_page` | Moves a page and its subpages to the space's trash; never deletes permanently |
 | `restore_page` | Restores a page and its subpages from the trash, or with `historyId` puts a saved revision back as the page's body and title, diagrams, mentions and formatting included |
@@ -49,7 +50,7 @@ Docmost's official MCP server and API keys are part of its paid Enterprise editi
 | `create_comment` | Posts a page comment, an inline comment attached to a `quote` copied from `get_page`, or with `parentCommentId` a reply in that comment's thread |
 | `update_comment` | Replaces the text of one of the account's own comments, or resolves or reopens a thread with `resolved`; before Docmost 0.98 resolving needs an Enterprise licence |
 | `delete_comment` | Permanently deletes a comment and removes its highlight; a whole thread needs `deleteReplies` |
-| `upload_attachment` | Uploads a local image or file (up to 50 MB) to a page and returns a Markdown image or link to place with `replace_page_text` or `update_page` |
+| `upload_attachment` | Uploads an image or file (up to 50 MB), from a path on the server's machine or as base64 `content` with a `fileName`, to a page and returns a Markdown image or link to place with `replace_page_text` or `update_page` |
 | `list_attachments` | Lists the files and images uploaded to a page, newest first, on Docmost 0.96 and newer |
 | `delete_attachment` | Permanently deletes a file from a page; needs space admin rights and Docmost 0.97 or newer |
 | `import_pages` | Creates pages from a `.md` or `.html` file, a `.zip`, or a folder, at the space root or under a parent page |
@@ -79,7 +80,11 @@ Paths are on the machine running the server, which over HTTP is not the client's
 
 `update_page` with a `heading` finds that heading by its text, ignoring case and any leading `#`, and works on everything below it down to the next heading of the same or a higher level, subsections included. `replace` keeps the heading and swaps what is under it, `prepend` adds content right under the heading, `append` adds it after the last subsection, and `delete` removes the heading too. A heading that appears twice is refused, as the section would be ambiguous.
 
-The change is made in the page's live document, like `replace_page_text`, so it merges with what people with the page open are typing, and diagrams, mentions and comments outside the section are kept. When the websocket can't be reached, the saved page's editor content is changed instead. The new content is Markdown with headings, paragraphs, bullet, numbered and task lists, code blocks, quotes, horizontal rules, bold, italic, strikethrough, inline code and links; tables, images, callouts and HTML are refused, so use `replace_page_text`, or `update_page` without `heading`, for those. Comments whose highlighted text is replaced or deleted keep their thread but lose the highlight, and the result's `commentHighlightsRemoved` says how many.
+The change is made in the page's live document, like `replace_page_text`, so it merges with what people with the page open are typing, and diagrams, mentions and comments outside the section are kept. When the websocket can't be reached, the saved page's editor content is changed instead. The new content is Markdown with headings, paragraphs, bullet, numbered and task lists, code blocks, quotes, horizontal rules, bold, italic, strikethrough, inline code, links and dates written as `<time data-type="date" datetime="YYYY-MM-DD"></time>`; tables, images, callouts and other HTML are refused, so use `replace_page_text`, `add_table_rows`, or `update_page` without `heading`, for those. Comments whose highlighted text is replaced or deleted keep their thread but lose the highlight, and the result's `commentHighlightsRemoved` says how many.
+
+### Table rows
+
+`add_table_rows` adds rows to an existing table without rewriting the page, so it works on pages that hold dates, mentions, comments or diagrams, where a whole-body `update_page` is refused. Each row is an array with one cell per column, in the table's column order; cells take the same inline Markdown as sections, dates included. Rows go after the last row, or with `position: "start"` right below the header row. When the page, or the `heading` section given, holds several top-level tables, `table` picks one, counting from 1. A row with the wrong number of cells, and a table with merged cells, are refused. Like section edits, the rows go into the live document and fall back to the saved page when the websocket can't be reached.
 
 ### Comments
 

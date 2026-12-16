@@ -12,6 +12,7 @@ export type LiveDocument = {
   document: EditorNode;
   replace: (block: EditorNode, start: number, end: number, newText: string) => void;
   insertBlocks: (after: EditorNode | undefined, nodes: EditorNode[]) => void;
+  insertChildren: (parent: EditorNode, index: number, nodes: EditorNode[]) => void;
   deleteBlocks: (nodes: EditorNode[]) => void;
   selection: (block: EditorNode, start: number, end: number) => YjsSelection;
   waitFor: (test: (document: EditorNode) => boolean, timeoutMs: number) => Promise<boolean>;
@@ -241,15 +242,27 @@ const createLiveDocument = (
     return index;
   };
 
-  const insertBlocks = (after: EditorNode | undefined, nodes: EditorNode[]) => {
-    let index = after === undefined ? 0 : indexOf(after) + 1;
+  const insertElements = (parent: Y.XmlFragment | Y.XmlElement, start: number, nodes: EditorNode[]) => {
+    let index = start;
     for (const node of nodes) {
       const element = new Y.XmlElement(node.type);
-      fragment.insert(index, [element]);
+      parent.insert(index, [element]);
       setAttributes(element, node.attrs ?? {});
       fillElement(element, node.content ?? []);
       index += 1;
     }
+  };
+
+  const insertBlocks = (after: EditorNode | undefined, nodes: EditorNode[]) => {
+    insertElements(fragment, after === undefined ? 0 : indexOf(after) + 1, nodes);
+  };
+
+  const insertChildren = (parent: EditorNode, index: number, nodes: EditorNode[]) => {
+    const element = elementOf(parent);
+    if (index < 0 || index > element.length) {
+      throw new LiveUnconfirmedError('The live document changed shape while editing; re-read the page.');
+    }
+    insertElements(element, index, nodes);
   };
 
   const deleteBlocks = (nodes: EditorNode[]) => {
@@ -286,6 +299,7 @@ const createLiveDocument = (
     document,
     replace,
     insertBlocks,
+    insertChildren,
     deleteBlocks,
     selection,
     waitFor,
