@@ -1,6 +1,6 @@
 ---
 name: docmost
-description: Read, search, write and review a self-hosted Docmost wiki with the docmost MCP server (@punyamsingh/docmost-mcp): research recipe, safe edits, comments, page placement.
+description: "Read, search, write and review a self-hosted Docmost wiki with the docmost MCP server (@punyamsingh/docmost-mcp): research recipe, safe edits, comments, page placement."
 ---
 
 # Docmost
