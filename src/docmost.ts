@@ -1027,7 +1027,11 @@ const refuseUnsupportedLine = (line: string, nextLine: string | undefined) => {
   if (trimmed.startsWith('$$')) {
     throw unsupportedMarkdown('math blocks');
   }
-  if (/^<[a-zA-Z/!]/.test(trimmed) && leadingDate(trimmed) === undefined) {
+  let rest = trimmed;
+  for (let date = leadingDate(rest); date !== undefined; date = leadingDate(rest)) {
+    rest = rest.slice(date.length).trimStart();
+  }
+  if (/^<[a-zA-Z/!]/.test(rest)) {
     throw unsupportedMarkdown('HTML');
   }
 };
