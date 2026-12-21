@@ -37,7 +37,7 @@ const harness = async (t: TestContext, mode: Mode, json: EditorNode = contactLog
     docmost.setCollabMode('notFound');
   }
   const add = async (args: Record<string, unknown>) => {
-    const result = await server.call('add_table_rows', { pageId: 'p1', ...args });
+    const result = await server.call('update_page', { pageId: 'p1', ...args });
     docmost.saveLive('p1');
     return { ...result, summary: result.isError ? undefined : JSON.parse(result.text) };
   };
@@ -89,14 +89,14 @@ for (const mode of MODES) {
     );
   });
 
-  test(`[${mode}] adds several rows below the header row with position start`, async (t) => {
+  test(`[${mode}] adds several rows below the header row with operation prepend`, async (t) => {
     const { add, saved } = await harness(t, mode);
     const { summary, text: output } = await add({
       rows: [
         ['a', 'b'],
         ['c', ''],
       ],
-      position: 'start',
+      operation: 'prepend',
     });
     assert.ok(summary, output);
     const rows = rowsOf(saved());
@@ -137,7 +137,7 @@ for (const mode of MODES) {
   });
 }
 
-test('refuses a wrong cell count, a missing table, merged cells and images without changing the page', async (t) => {
+test('refuses a wrong cell count, a missing table, merged cells, images and mixed arguments without changing the page', async (t) => {
   const merged = doc(
     table(
       row(cell('tableHeader', text('A')), cell('tableHeader', text('B'))),
@@ -159,9 +159,20 @@ test('refuses a wrong cell count, a missing table, merged cells and images witho
     [{ pageId: 'p1', rows: [['![x](/x.png)', 'b']] }, /images/],
     [{ pageId: 'p2', rows: [['a']] }, 'The page has no table. Nothing changed.'],
     [{ pageId: 'p3', rows: [['a', 'b']] }, "Table 1 has merged cells, so rows can't be added to it. Nothing changed."],
+    [
+      { pageId: 'p1', rows: [['a', 'b']], markdown: 'x' },
+      'Add rows in a separate update_page call without markdown, title or icon. Nothing changed.',
+    ],
+    [
+      { pageId: 'p1', rows: [['a', 'b']], operation: 'replace' },
+      'rows can only be added, with append or prepend, not replace. Nothing changed.',
+    ],
+    [{ pageId: 'p1', table: 1 }, 'table chooses the table that rows go into, so it needs rows. Nothing changed.'],
+    [{ pageId: 'p1', rows: [['a', 'b']], addLabels: ['x'] }, /^Change labels in a separate update_page call/],
+    [{ pageId: 'p1', rows: [['a', 'b']], expectedUpdatedAt: '2026-11-01T00:00:00.000Z' }, /^Page changed at /],
   ];
   for (const [args, message] of cases) {
-    const result = await server.call('add_table_rows', args);
+    const result = await server.call('update_page', args);
     assert.equal(result.isError, true, JSON.stringify(args));
     if (typeof message === 'string') {
       assert.equal(result.text, message);
@@ -178,7 +189,7 @@ test('merges with an open editor that is typing elsewhere on the page', async (t
   const editor = await openTestEditor(t, docmost, 'p1');
   await editor.typeParagraph('Typed while the row was added.');
 
-  const result = await server.call('add_table_rows', { pageId: 'p1', rows: [['x', 'y']] });
+  const result = await server.call('update_page', { pageId: 'p1', rows: [['x', 'y']] });
   assert.equal(result.isError, false, result.text);
   docmost.saveLive('p1');
   const saved = docmost.page('p1')?.json;

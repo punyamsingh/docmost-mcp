@@ -1486,6 +1486,7 @@ export type AddTableRowsInput = {
   table?: number;
   heading?: string;
   position?: 'start' | 'end';
+  expectedUpdatedAt?: string;
 };
 
 export type ExportFormat = 'markdown' | 'html';
@@ -2142,7 +2143,9 @@ export const createDocmostClient = (config: DocmostConfig) => {
     if (input.rows.length === 0) {
       throw new DocmostError('rows is empty. Nothing changed.');
     }
+    const expectedTime = parseExpectedUpdatedAt(input.expectedUpdatedAt);
     const editorPage = await post('/pages/info', { pageId: normalizePageReference(input.pageId) }, editorPageSchema);
+    refuseStaleWrite(editorPage, input.expectedUpdatedAt, expectedTime);
     const attempt = await openLive(editorPage.id);
     const live = 'live' in attempt ? attempt.live : undefined;
     try {

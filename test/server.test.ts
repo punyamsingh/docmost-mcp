@@ -25,7 +25,7 @@ const statusWithHost = (url: string, host: string, token: string) =>
       .end(body);
   });
 
-test('lists the 25 tools with their annotations and sends the instructions', async (t) => {
+test('lists the 24 tools with their annotations and sends the instructions', async (t) => {
   const { docmost, server } = await startHarness(t, []);
   const { tools } = await server.client.listTools();
   const readOnly = { readOnlyHint: true, openWorldHint: true };
@@ -44,7 +44,6 @@ test('lists the 25 tools with their annotations and sends the instructions', asy
     create_page: { ...write, destructiveHint: false },
     update_page: { ...write, destructiveHint: true },
     replace_page_text: { ...write, destructiveHint: true },
-    add_table_rows: { ...write, destructiveHint: false },
     move_page: { ...write, destructiveHint: false },
     delete_page: { ...write, destructiveHint: true, idempotentHint: true },
     restore_page: { ...write, destructiveHint: true },
