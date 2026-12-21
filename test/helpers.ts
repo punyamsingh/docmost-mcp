@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,10 +17,18 @@ import { EMAIL, PASSWORD, startFakeDocmost, type FakeDocmost, type FakePage } fr
 
 const SERVER_ENTRY = fileURLToPath(new URL('../build/index.js', import.meta.url));
 
+/** Creates a temporary directory that is removed when the test ends. */
+export const makeTempDir = async (t: TestContext, prefix: string) => {
+  const directory = await mkdtemp(join(tmpdir(), prefix));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  return directory;
+};
+
 export const startServer = async (
   docmostUrl: string,
   options: { password?: string; cacheHome?: string; collabUrl?: string; env?: Record<string, string> } = {},
 ) => {
+  const ownsCacheHome = options.cacheHome === undefined;
   const cacheHome = options.cacheHome ?? (await mkdtemp(join(tmpdir(), 'docmost-mcp-test-')));
   const client = new Client({ name: 'docmost-mcp-tests', version: '0.0.0' });
   await client.connect(
@@ -46,7 +54,14 @@ export const startServer = async (
     return { isError: result.isError === true, text, structured: result.structuredContent };
   };
 
-  return { client, call, cacheHome, close: () => client.close() };
+  const close = async () => {
+    await client.close();
+    if (ownsCacheHome) {
+      await rm(cacheHome, { recursive: true, force: true });
+    }
+  };
+
+  return { client, call, cacheHome, close };
 };
 
 export const runHttpServer = (t: TestContext, docmostUrl: string, args: string[], env: Record<string, string> = {}) => {

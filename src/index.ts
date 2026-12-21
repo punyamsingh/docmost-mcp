@@ -321,6 +321,9 @@ const updatedPageOutput = pageOutput.partial().extend({
   blocksRemoved: z.number().optional(),
   blocksAdded: z.number().optional(),
   commentHighlightsRemoved: z.number().optional(),
+  table: z.number().optional().describe('Which table the rows went into, counting from 1.'),
+  rowsAdded: z.number().optional(),
+  columns: z.number().optional(),
   liveMerge: liveMergeOutput.optional(),
   liveMergeSkipped: liveMergeSkippedOutput,
 });
@@ -486,7 +489,7 @@ const createServer = (): McpServer => {
     {
       instructions: readOnly
         ? 'Read-only Docmost wiki access: the tools that change Docmost are turned off. Every page argument accepts a page id, slug id or page URL.'
-        : 'Docmost wiki access. Every page argument accepts a page id, slug id or page URL. Read a page with get_page before changing it. For small changes use replace_page_text with text copied exactly from get_page output. To rewrite, add to or remove the part of a page under one heading, use update_page with heading. For whole-body rewrites use update_page with operation replace and pass the updatedAt from your read as expectedUpdatedAt. To undo changes, find the revision with list_page_history and pass its historyId to restore_page. Markdown bodies must not repeat the page title as a leading # heading. To comment on a sentence, pass create_comment a quote copied from get_page.',
+        : 'Docmost wiki access. Every page argument accepts a page id, slug id or page URL. Read a page with get_page before changing it. For small changes use replace_page_text with text copied exactly from get_page output. To rewrite, add to or remove the part of a page under one heading, use update_page with heading. To add rows to a table, use update_page with rows. For whole-body rewrites use update_page with operation replace and pass the updatedAt from your read as expectedUpdatedAt. To undo changes, find the revision with list_page_history and pass its historyId to restore_page. Markdown bodies must not repeat the page title as a leading # heading. To comment on a sentence, pass create_comment a quote copied from get_page.',
     },
   );
   if (readOnly) {
@@ -889,7 +892,7 @@ const createServer = (): McpServer => {
     {
       title: 'Update a Docmost page',
       description:
-        'Writes Markdown to a page, replacing, appending to or prepending to the whole body or, with heading, only the part under that heading, which can also be deleted, and can rename the page, change its icon, or in a call of their own add and remove labels; a whole-body replace is refused on pages holding content Markdown cannot carry, such as mentions or comments.',
+        'Writes Markdown to a page, replacing, appending to or prepending to the whole body or, with heading, only the part under that heading, which can also be deleted, and can rename the page, change its icon, with rows add rows to a table while keeping the rest of the page as it is, or in a call of their own add and remove labels; a whole-body replace is refused on pages holding content Markdown cannot carry, such as mentions or comments.',
       inputSchema: {
         pageId: pageReferenceSchema,
         markdown: z
@@ -903,14 +906,30 @@ const createServer = (): McpServer => {
           .enum(['replace', 'append', 'prepend', 'delete'])
           .optional()
           .describe(
-            'How markdown is applied; defaults to replace. With heading, replace swaps the content under it, prepend adds right under it, append adds after its subsections, and delete removes the heading with its content.',
+            'How markdown is applied; defaults to replace. With heading, replace swaps the content under it, prepend adds right under it, append adds after its subsections, and delete removes the heading with its content. With rows, append, the default there, adds after the last row and prepend right below the header row.',
           ),
         heading: z
           .string()
           .min(1)
           .optional()
           .describe(
-            "Apply the operation to this heading's section, down to the next heading of the same or a higher level, merging with anyone editing; text ignoring case and any leading #.",
+            "Apply the operation to this heading's section, down to the next heading of the same or a higher level, merging with anyone editing; text ignoring case and any leading #. With rows, the table is looked for in this section.",
+          ),
+        rows: z
+          .array(z.array(z.string()).min(1))
+          .min(1)
+          .max(500)
+          .optional()
+          .describe(
+            'Rows to add to a table, instead of markdown, each an array with one inline Markdown string per column, in the table\'s column order; a date is written <time data-type="date" datetime="YYYY-MM-DD"></time>.',
+          ),
+        table: z
+          .number()
+          .int()
+          .min(1)
+          .optional()
+          .describe(
+            'Which table rows go into, counting from 1 among the top-level tables of the page or of the heading section; needed when there are several.',
           ),
         title: z.string().min(1).optional().describe('New page title.'),
         icon: z.string().optional().describe('New emoji icon.'),
@@ -935,15 +954,41 @@ const createServer = (): McpServer => {
       outputSchema: updatedPageOutput,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    ({ pageId, markdown, operation, heading, title, icon, expectedUpdatedAt, addLabels, removeLabels }) =>
+    ({ pageId, markdown, operation, heading, rows, table, title, icon, expectedUpdatedAt, addLabels, removeLabels }) =>
       runTool<typeof updatedPageOutput>(async (client) => {
         if (addLabels !== undefined || removeLabels !== undefined) {
-          if ([markdown, operation, heading, title, icon, expectedUpdatedAt].some((value) => value !== undefined)) {
+          if (
+            [markdown, operation, heading, rows, table, title, icon, expectedUpdatedAt].some(
+              (value) => value !== undefined,
+            )
+          ) {
             throw new Error(
               'Change labels in a separate update_page call with only pageId, addLabels and removeLabels. Nothing changed.',
             );
           }
           return { labels: await client.updatePageLabels({ pageId, add: addLabels, remove: removeLabels }) };
+        }
+        if (rows !== undefined) {
+          if (markdown !== undefined || title !== undefined || icon !== undefined) {
+            throw new Error(
+              'Add rows in a separate update_page call without markdown, title or icon. Nothing changed.',
+            );
+          }
+          if (operation === 'replace' || operation === 'delete') {
+            throw new Error(`rows can only be added, with append or prepend, not ${operation}. Nothing changed.`);
+          }
+          const { page, ...result } = await client.addTableRows({
+            pageId,
+            rows,
+            table,
+            heading,
+            position: operation === 'prepend' ? 'start' : 'end',
+            expectedUpdatedAt,
+          });
+          return { ...summarizePage(client, page), ...result };
+        }
+        if (table !== undefined) {
+          throw new Error('table chooses the table that rows go into, so it needs rows. Nothing changed.');
         }
         if (heading === undefined) {
           if (operation === 'delete') {
@@ -1250,13 +1295,24 @@ const createServer = (): McpServer => {
     {
       title: 'Upload a file to a Docmost page',
       description:
-        'Uploads a local image or file of up to 50 MB to a page and returns its URL and a Markdown image or link to place in the page with replace_page_text or update_page.',
+        'Uploads an image or file of up to 50 MB to a page, read from filePath on the machine running this server or given as fileName and base64 content, and returns its URL and a Markdown image or link to place in the page with replace_page_text or update_page.',
       inputSchema: {
         pageId: pageReferenceSchema,
         filePath: z
           .string()
           .min(1)
-          .describe('Path to the file on the machine running this server; ~ means the home directory.'),
+          .optional()
+          .describe(
+            'Path to the file on the machine running this server; ~ means the home directory. Omit when passing content.',
+          ),
+        fileName: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            'Name for the uploaded file, such as letter.pdf, whose extension sets its type; needed with content.',
+          ),
+        content: z.string().min(1).optional().describe("The file's bytes as base64, instead of filePath."),
         altText: z
           .string()
           .min(1)
@@ -1266,8 +1322,19 @@ const createServer = (): McpServer => {
       outputSchema: uploadedAttachmentOutput,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    ({ pageId, filePath, altText }) =>
-      runTool<typeof uploadedAttachmentOutput>((client) => client.uploadAttachment({ pageId, filePath, altText })),
+    ({ pageId, filePath, fileName, content, altText }) =>
+      runTool<typeof uploadedAttachmentOutput>((client) => {
+        if (filePath !== undefined) {
+          if (fileName !== undefined || content !== undefined) {
+            throw new Error('Pass either filePath, or fileName with content, not both. Nothing was uploaded.');
+          }
+          return client.uploadAttachment({ pageId, filePath, altText });
+        }
+        if (fileName === undefined || content === undefined) {
+          throw new Error('Pass filePath, or fileName with content. Nothing was uploaded.');
+        }
+        return client.uploadAttachment({ pageId, fileName, content, altText });
+      }),
   );
 
   server.registerTool(

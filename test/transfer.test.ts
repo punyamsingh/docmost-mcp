@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { z } from 'zod';
 import { makePage, makeZip, readZip, SPACE_ID } from './fake-docmost.ts';
-import { startHarness } from './helpers.ts';
+import { makeTempDir, startHarness } from './helpers.ts';
 
 const exportResultSchema = z.object({
   path: z.string(),
@@ -21,7 +20,7 @@ const importResultSchema = z.object({
   moveFailed: z.string().optional(),
 });
 
-const tempDir = () => mkdtemp(join(tmpdir(), 'docmost-mcp-transfer-'));
+const tempDir = (t: TestContext) => makeTempDir(t, 'docmost-mcp-transfer-');
 
 const zipNames = (bytes: Buffer) => {
   const entries = readZip(bytes);
@@ -38,7 +37,7 @@ const treePages = [
 
 test('exports a page with its subpages as a .zip to a new path', async (t) => {
   const { docmost, server } = await startHarness(t, treePages);
-  const outputPath = join(await tempDir(), 'out', 'runbook.zip');
+  const outputPath = join(await tempDir(t), 'out', 'runbook.zip');
 
   const result = await server.call('export_pages', {
     pageId: 'Sp1',
@@ -65,7 +64,7 @@ test('exports a page with its subpages as a .zip to a new path', async (t) => {
 
 test('names a single-page export after Docmost when outputPath is a folder', async (t) => {
   const { server } = await startHarness(t, treePages);
-  const folder = await tempDir();
+  const folder = await tempDir(t);
 
   const result = await server.call('export_pages', { pageId: 'p2', format: 'html', outputPath: folder });
   assert.equal(result.isError, false, result.text);
@@ -77,7 +76,7 @@ test('names a single-page export after Docmost when outputPath is a folder', asy
 
 test('refuses to replace an existing file unless overwrite is set', async (t) => {
   const { docmost, server } = await startHarness(t, treePages);
-  const folder = await tempDir();
+  const folder = await tempDir(t);
   const outputPath = join(folder, 'runbook.md');
   await writeFile(outputPath, 'keep me');
 
@@ -100,7 +99,7 @@ test('refuses to replace an existing file unless overwrite is set', async (t) =>
 
 test('exports a space as a .zip only for a space admin', async (t) => {
   const { docmost, server } = await startHarness(t, treePages);
-  const folder = await tempDir();
+  const folder = await tempDir(t);
 
   const refused = await server.call('export_pages', { spaceId: SPACE_ID, format: 'markdown', outputPath: folder });
   assert.equal(refused.isError, true);
@@ -117,7 +116,7 @@ test('exports a space as a .zip only for a space admin', async (t) => {
 
 test('export_pages takes a page or a space, not both or neither, and no includeChildren for a space', async (t) => {
   const { server } = await startHarness(t, treePages);
-  const outputPath = await tempDir();
+  const outputPath = await tempDir(t);
 
   for (const args of [{}, { pageId: 'p1', spaceId: SPACE_ID }]) {
     const result = await server.call('export_pages', { ...args, format: 'markdown', outputPath });
@@ -135,7 +134,7 @@ test('export_pages takes a page or a space, not both or neither, and no includeC
 
 test('imports one .md file under parentPageId', async (t) => {
   const { docmost, server } = await startHarness(t, [makePage({ id: 'p1', title: 'Guides' })]);
-  const filePath = join(await tempDir(), 'deploy.md');
+  const filePath = join(await tempDir(t), 'deploy.md');
   await writeFile(filePath, '# Deploying\n\nRun the script.');
 
   const result = await server.call('import_pages', { path: filePath, parentPageId: 'Sp1' });
@@ -154,7 +153,7 @@ test('imports one .md file under parentPageId', async (t) => {
 
 test('zips a folder, imports it nested by folder, and moves it under the parent', async (t) => {
   const { docmost, server } = await startHarness(t, [makePage({ id: 'p1', title: 'Guides' })]);
-  const folder = join(await tempDir(), 'docs');
+  const folder = join(await tempDir(t), 'docs');
   await mkdir(join(folder, 'guide'), { recursive: true });
   await writeFile(join(folder, 'guide.md'), '# Guide\n\nSee [setup](guide/setup.md).');
   await writeFile(join(folder, 'guide', 'setup.md'), 'Install it.\n\n![diagram](diagram.png)');
@@ -185,7 +184,7 @@ test('zips a folder, imports it nested by folder, and moves it under the parent'
 
 test('imports a .zip to the space root with every new root page', async (t) => {
   const { docmost, server } = await startHarness(t, [makePage({ id: 'p1', title: 'Existing' })]);
-  const zipPath = join(await tempDir(), 'handbook.zip');
+  const zipPath = join(await tempDir(t), 'handbook.zip');
   await writeFile(
     zipPath,
     makeZip([
@@ -214,7 +213,7 @@ test('imports a .zip to the space root with every new root page', async (t) => {
 test('returns the task id when the import is still running after the wait', async (t) => {
   const { docmost, server } = await startHarness(t, [], { env: { DOCMOST_IMPORT_WAIT_SECONDS: '1' } });
   docmost.setImportMode('hang');
-  const zipPath = join(await tempDir(), 'big.zip');
+  const zipPath = join(await tempDir(t), 'big.zip');
   await writeFile(zipPath, makeZip([{ name: 'big.md', contents: Buffer.from('Big.') }]));
 
   const result = await server.call('import_pages', { path: zipPath, spaceId: SPACE_ID });
@@ -229,7 +228,7 @@ test('returns the task id when the import is still running after the wait', asyn
 
 test('refuses a failed task, a missing path and Enterprise-only file types', async (t) => {
   const { docmost, server } = await startHarness(t, []);
-  const folder = await tempDir();
+  const folder = await tempDir(t);
   const docxPath = join(folder, 'plan.docx');
   const otherPath = join(folder, 'notes.txt');
   await writeFile(docxPath, 'PK');
@@ -244,7 +243,7 @@ test('refuses a failed task, a missing path and Enterprise-only file types', asy
   const other = await server.call('import_pages', { path: otherPath, spaceId: SPACE_ID });
   assert.equal(other.isError, true);
   assert.match(other.text, /takes a \.md, \.html or \.zip file or a folder/);
-  const empty = await server.call('import_pages', { path: await tempDir(), spaceId: SPACE_ID });
+  const empty = await server.call('import_pages', { path: await tempDir(t), spaceId: SPACE_ID });
   assert.equal(empty.isError, true);
   assert.match(empty.text, /holds no \.md or \.html files/);
   assert.equal(docmost.requests.filter((entry) => IMPORT_ENDPOINTS.includes(entry.endpoint)).length, 0);
@@ -261,7 +260,7 @@ test('refuses a failed task, a missing path and Enterprise-only file types', asy
 test('returns the imported pages with moved: false when the move fails', async (t) => {
   const { docmost, server } = await startHarness(t, [makePage({ id: 'p1', title: 'Guides' })]);
   docmost.rejectMoves(403, 'Forbidden');
-  const filePath = join(await tempDir(), 'deploy.md');
+  const filePath = join(await tempDir(t), 'deploy.md');
   await writeFile(filePath, 'Run the script.');
 
   const result = await server.call('import_pages', { path: filePath, parentPageId: 'p1' });

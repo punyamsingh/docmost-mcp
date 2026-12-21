@@ -181,6 +181,36 @@ for (const mode of MODES) {
   });
 }
 
+test('lines that start with dates are written, and an impossible date or HTML after a date is refused', async (t) => {
+  const { edit, saved } = await harness(t, 'saved', doc(heading(2, 'Notes')));
+  const result = await edit({
+    heading: 'Notes',
+    operation: 'append',
+    markdown:
+      '<time data-type="date" datetime="2026-12-16"></time> call\n<time data-type="date" datetime="2026-12-17"></time><time data-type="date" datetime="2026-12-18"></time>',
+  });
+  assert.equal(result.isError, false, result.text);
+  assert.deepEqual(
+    saved(),
+    doc(
+      heading(2, 'Notes'),
+      paragraph(
+        { type: 'date', attrs: { date: '2026-12-16' } },
+        text(' call '),
+        { type: 'date', attrs: { date: '2026-12-17' } },
+        { type: 'date', attrs: { date: '2026-12-18' } },
+      ),
+    ),
+  );
+  for (const markdown of [
+    '<time data-type="date" datetime="2026-02-30"></time>',
+    '<time data-type="date" datetime="2026-12-16"></time> <b>x</b>',
+  ]) {
+    const refused = await edit({ heading: 'Notes', operation: 'append', markdown });
+    assert.match(refused.text, /can't write HTML/, markdown);
+  }
+});
+
 test('typing someone has not saved yet survives a section replace', async (t) => {
   const { docmost, edit } = await harness(t, 'live');
   const editor = await openTestEditor(t, docmost, 'p1');

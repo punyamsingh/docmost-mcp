@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, truncate, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, truncate, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { z } from 'zod';
 import { makePage } from './fake-docmost.ts';
-import { startHarness } from './helpers.ts';
+import { makeTempDir, startHarness } from './helpers.ts';
 
 const uploadResultSchema = z.object({
   id: z.string(),
@@ -16,8 +15,8 @@ const uploadResultSchema = z.object({
   markdown: z.string(),
 });
 
-const writeTempFile = async (name: string, contents: Uint8Array | string) => {
-  const directory = await mkdtemp(join(tmpdir(), 'docmost-mcp-upload-'));
+const writeTempFile = async (t: TestContext, name: string, contents: Uint8Array | string) => {
+  const directory = await makeTempDir(t, 'docmost-mcp-upload-');
   const filePath = join(directory, name);
   await writeFile(filePath, contents);
   return filePath;
@@ -27,7 +26,7 @@ const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a
 
 test('uploads an image to the page and returns a Markdown image', async (t) => {
   const { docmost, server } = await startHarness(t, [makePage({ id: 'p1' })]);
-  const filePath = await writeTempFile('diagram.png', PNG_BYTES);
+  const filePath = await writeTempFile(t, 'diagram.png', PNG_BYTES);
 
   const result = await server.call('upload_attachment', { pageId: 'Sp1', filePath });
   assert.equal(result.isError, false, result.text);
@@ -49,8 +48,8 @@ test('uploads an image to the page and returns a Markdown image', async (t) => {
 
 test('other files come back as a Markdown link with the given text', async (t) => {
   const { docmost, server } = await startHarness(t, [makePage({ id: 'p1' })]);
-  const pdfPath = await writeTempFile('report.pdf', '%PDF-1.4');
-  const otherPath = await writeTempFile('notes.xyz', 'data');
+  const pdfPath = await writeTempFile(t, 'report.pdf', '%PDF-1.4');
+  const otherPath = await writeTempFile(t, 'notes.xyz', 'data');
 
   const pdf = uploadResultSchema.parse(
     JSON.parse(
@@ -69,7 +68,7 @@ test('other files come back as a Markdown link with the given text', async (t) =
 
 test('refuses a missing path, a directory and a file over 50 MB without uploading', async (t) => {
   const { docmost, server } = await startHarness(t, [makePage({ id: 'p1' })]);
-  const directory = await mkdtemp(join(tmpdir(), 'docmost-mcp-upload-'));
+  const directory = await makeTempDir(t, 'docmost-mcp-upload-');
   const folder = join(directory, 'folder');
   await mkdir(folder);
   const largePath = join(directory, 'large.bin');
@@ -91,9 +90,47 @@ test('refuses a missing path, a directory and a file over 50 MB without uploadin
   assert.equal(docmost.uploads().length, 0);
 });
 
+test('uploads base64 content under the given file name', async (t) => {
+  const { docmost, server } = await startHarness(t, [makePage({ id: 'p1' })]);
+  const pdf = new TextEncoder().encode('%PDF-1.4 scanned letter');
+
+  const result = await server.call('upload_attachment', {
+    pageId: 'p1',
+    fileName: 'uploads/../letter.pdf',
+    content: Buffer.from(pdf).toString('base64'),
+    altText: 'Original letter',
+  });
+  assert.equal(result.isError, false, result.text);
+  const uploaded = uploadResultSchema.parse(JSON.parse(result.text));
+  assert.equal(uploaded.fileName, 'letter.pdf');
+  assert.equal(uploaded.mimeType, 'application/pdf');
+  assert.equal(uploaded.size, pdf.byteLength);
+  assert.equal(uploaded.markdown, '[Original letter](/api/files/attachment-1/letter.pdf)');
+  assert.deepEqual(docmost.uploads()[0]?.bytes, pdf);
+});
+
+test('refuses content that is not base64 and mixed or missing inputs without uploading', async (t) => {
+  const { docmost, server } = await startHarness(t, [makePage({ id: 'p1' })]);
+  const filePath = await writeTempFile(t, 'photo.png', PNG_BYTES);
+  const cases: [Record<string, unknown>, RegExp][] = [
+    [{ fileName: 'a.png', content: 'not base64!' }, /^content is not base64\.$/],
+    [{ fileName: 'a.png', content: '====' }, /^content is not base64\.$/],
+    [{ fileName: '..', content: 'AAAA' }, /has no file name\.$/],
+    [{ filePath, fileName: 'a.png', content: 'AAAA' }, /not both/],
+    [{ content: 'AAAA' }, /^Pass filePath, or fileName with content\./],
+    [{}, /^Pass filePath, or fileName with content\./],
+  ];
+  for (const [args, message] of cases) {
+    const result = await server.call('upload_attachment', { pageId: 'p1', ...args });
+    assert.equal(result.isError, true, JSON.stringify(Object.keys(args)));
+    assert.match(result.text, message);
+  }
+  assert.equal(docmost.uploads().length, 0);
+});
+
 test('logs in again and resends the upload when the session expired', async (t) => {
   const { docmost, server } = await startHarness(t, [makePage({ id: 'p1' })]);
-  const filePath = await writeTempFile('photo.jpg', 'jpeg');
+  const filePath = await writeTempFile(t, 'photo.jpg', 'jpeg');
 
   await server.call('get_page', { pageId: 'p1' });
   docmost.revokeTokens();
@@ -105,7 +142,7 @@ test('logs in again and resends the upload when the session expired', async (t) 
 
 test('reports Docmost refusing the upload', async (t) => {
   const { server } = await startHarness(t, [makePage({ id: 'p1' })]);
-  const filePath = await writeTempFile('photo.png', PNG_BYTES);
+  const filePath = await writeTempFile(t, 'photo.png', PNG_BYTES);
 
   const result = await server.call('upload_attachment', {
     pageId: '00000000-0000-4000-8000-000000000000',
@@ -122,7 +159,7 @@ test('lists the files on a page newest first, then deletes one as a space admin'
     ['p2', 'other.txt'],
     ['p1', 'report.pdf'],
   ] as const) {
-    const upload = await server.call('upload_attachment', { pageId, filePath: await writeTempFile(name, 'data') });
+    const upload = await server.call('upload_attachment', { pageId, filePath: await writeTempFile(t, name, 'data') });
     assert.equal(upload.isError, false, upload.text);
   }
 

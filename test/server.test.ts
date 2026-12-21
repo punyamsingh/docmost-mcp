@@ -141,6 +141,29 @@ test('serves the same tools over Streamable HTTP with --http, behind the bearer 
   assert.equal(docmost.requests.length, 0);
 });
 
+test('accepts uploads past the transport default of 4 MiB over Streamable HTTP and refuses content over 50 MB', async (t) => {
+  const { docmost } = await startHarness(t, [makePage({ id: 'p1' })]);
+  const token = 'test-token';
+  const url = await runHttpServer(t, docmost.url, ['--http', '--port', '0'], { DOCMOST_MCP_TOKEN: token }).listening();
+  const httpClient = await connectHttpClient(t, url, token);
+  const bytes = Buffer.alloc(5 * 1024 * 1024, 7);
+
+  const result = await httpClient.callTool({
+    name: 'upload_attachment',
+    arguments: { pageId: 'p1', fileName: 'scan.bin', content: bytes.toString('base64') },
+  });
+  assert.notEqual(result.isError, true, JSON.stringify(result.content));
+  assert.equal(docmost.uploads()[0]?.bytes.byteLength, bytes.byteLength);
+
+  const large = await httpClient.callTool({
+    name: 'upload_attachment',
+    arguments: { pageId: 'p1', fileName: 'large.bin', content: Buffer.alloc(50 * 1024 * 1024 + 3).toString('base64') },
+  });
+  assert.equal(large.isError, true);
+  assert.match(JSON.stringify(large.content), /large\.bin is 50\.0 MB; uploads are limited to 50 MB\./);
+  assert.equal(docmost.uploads().length, 1);
+});
+
 test('refuses to bind beyond loopback without DOCMOST_MCP_TOKEN', async (t) => {
   const { exited } = runHttpServer(t, 'http://127.0.0.1:9', ['--http', '--port', '0', '--host', '0.0.0.0']);
   const { code, stderr } = await exited;
