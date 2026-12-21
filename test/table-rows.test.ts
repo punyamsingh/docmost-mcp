@@ -186,3 +186,29 @@ test('merges with an open editor that is typing elsewhere on the page', async (t
   assert.equal(saved?.content?.at(-1)?.content?.[0]?.text, 'Typed while the row was added.');
   assert.equal(docmost.writes().length, 0);
 });
+
+test('the saved page is read again after the live attempt, so a save made meanwhile is kept', async (t) => {
+  const { docmost, add, saved } = await harness(t, 'saved');
+  docmost.onRequest((request) => {
+    const stored = docmost.page('p1');
+    if (request.endpoint === '/auth/collab-token' && stored?.json) {
+      stored.json = doc(...(stored.json.content ?? []), paragraph(text('Saved meanwhile.')));
+    }
+  });
+  const { summary, text: output } = await add({ rows: [['x', 'y']] });
+  assert.ok(summary, output);
+  assert.equal(rowsOf(saved()).length, 3);
+  assert.deepEqual(saved()?.content?.at(-1), paragraph(text('Saved meanwhile.')));
+});
+
+test('an update Docmost accepts without saving is reported as an error', async (t) => {
+  const { docmost, add, saved } = await harness(t, 'saved');
+  docmost.dropContentUpdates();
+  const result = await add({ rows: [['x', 'y']] });
+  assert.equal(result.isError, true);
+  assert.equal(
+    result.text,
+    'Docmost accepted the update but did not save it: table 1 has 2 rows, not 3. Nothing changed.',
+  );
+  assert.deepEqual(saved(), contactLog());
+});

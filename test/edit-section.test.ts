@@ -181,6 +181,33 @@ for (const mode of MODES) {
   });
 }
 
+test('a line that starts with a date is written, and one with an impossible date is refused as HTML', async (t) => {
+  const { edit, saved } = await harness(t, 'saved', doc(heading(2, 'Notes')));
+  const result = await edit({
+    heading: 'Notes',
+    operation: 'append',
+    markdown:
+      '<time data-type="date" datetime="2026-12-16"></time> call\n<time data-type="date" datetime="2026-12-17"></time>',
+  });
+  assert.equal(result.isError, false, result.text);
+  assert.deepEqual(
+    saved(),
+    doc(
+      heading(2, 'Notes'),
+      paragraph({ type: 'date', attrs: { date: '2026-12-16' } }, text(' call '), {
+        type: 'date',
+        attrs: { date: '2026-12-17' },
+      }),
+    ),
+  );
+  const impossible = await edit({
+    heading: 'Notes',
+    operation: 'append',
+    markdown: '<time data-type="date" datetime="2026-02-30"></time>',
+  });
+  assert.match(impossible.text, /can't write HTML/);
+});
+
 test('typing someone has not saved yet survives a section replace', async (t) => {
   const { docmost, edit } = await harness(t, 'live');
   const editor = await openTestEditor(t, docmost, 'p1');

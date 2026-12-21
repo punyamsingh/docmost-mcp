@@ -334,6 +334,7 @@ export const startFakeDocmost = async (
   let collabTokenCount = 0;
   let clock = Date.parse(START_TIME);
   let updateRejection: { status: number; message: string } | undefined;
+  let contentUpdates: 'apply' | 'drop' = 'apply';
   let collabMode: CollabMode = 'normal';
   const requestHooks: ((request: FakeRequest) => void)[] = [];
   const fileTasks: FakeFileTask[] = [];
@@ -1176,7 +1177,7 @@ export const startFakeDocmost = async (
         send(response, updateRejection.status, { message: updateRejection.message });
         return;
       }
-      applyUpdate(page, body);
+      applyUpdate(page, contentUpdates === 'drop' ? { ...body, content: undefined } : body);
       touch(page);
       send(response, 200, { data: pageInfo(page, body.format) });
       return;
@@ -1411,6 +1412,10 @@ export const startFakeDocmost = async (
     },
     rejectUpdates: (status: number, message: string) => {
       updateRejection = { status, message };
+    },
+    // Docmost without Redis answers a content update with success and writes nothing.
+    dropContentUpdates: () => {
+      contentUpdates = 'drop';
     },
     setCollabMode: (mode: CollabMode) => {
       collabMode = mode;

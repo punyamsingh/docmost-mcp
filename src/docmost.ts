@@ -890,6 +890,11 @@ const isCalendarDate = (value: string): boolean => {
   return Number.isFinite(day.getTime()) && day.toISOString().slice(0, 10) === value;
 };
 
+const leadingDate = (text: string): { date: string; length: number } | undefined => {
+  const match = DATE_ELEMENT.exec(text);
+  return match?.[1] !== undefined && isCalendarDate(match[1]) ? { date: match[1], length: match[0].length } : undefined;
+};
+
 const parseInline = (text: string, marks: EditorMark[] = []): EditorNode[] => {
   const nodes: EditorNode[] = [];
   let buffer = '';
@@ -953,11 +958,11 @@ const parseInline = (text: string, marks: EditorMark[] = []): EditorNode[] => {
       }
     }
     if (character === '<') {
-      const dateElement = DATE_ELEMENT.exec(text.slice(index));
-      if (dateElement?.[1] !== undefined && isCalendarDate(dateElement[1])) {
+      const dateElement = leadingDate(text.slice(index));
+      if (dateElement !== undefined) {
         flush();
-        nodes.push({ type: 'date', attrs: { date: dateElement[1] } });
-        index += dateElement[0].length;
+        nodes.push({ type: 'date', attrs: { date: dateElement.date } });
+        index += dateElement.length;
         continue;
       }
       const autolink = /^<(https?:\/\/[^\s<>]+|mailto:[^\s<>]+)>/.exec(text.slice(index));
@@ -1022,7 +1027,7 @@ const refuseUnsupportedLine = (line: string, nextLine: string | undefined) => {
   if (trimmed.startsWith('$$')) {
     throw unsupportedMarkdown('math blocks');
   }
-  if (/^<[a-zA-Z/!]/.test(trimmed)) {
+  if (/^<[a-zA-Z/!]/.test(trimmed) && leadingDate(trimmed) === undefined) {
     throw unsupportedMarkdown('HTML');
   }
 };
@@ -1201,15 +1206,18 @@ export type TableRowsPlan = {
   columns: number;
 };
 
+const tablesIn = (document: EditorNode, heading: string | undefined): EditorNode[] =>
+  (heading === undefined ? (document.content ?? []) : findSectionBlocks(document, heading).body).filter(
+    (block) => block.type === 'table',
+  );
+
 /** Finds the table that new rows go into and builds the rows from inline Markdown cells. */
 export const planTableRows = (
   document: EditorNode,
   input: { rows: string[][]; table?: number; heading?: string; position?: 'start' | 'end' },
 ): TableRowsPlan => {
-  const scope =
-    input.heading === undefined ? (document.content ?? []) : findSectionBlocks(document, input.heading).body;
   const where = input.heading === undefined ? '' : ` under "${input.heading}"`;
-  const tables = scope.filter((block) => block.type === 'table');
+  const tables = tablesIn(document, input.heading);
   if (tables.length === 0) {
     throw new DocmostError(`The page has no table${where}. Nothing changed.`);
   }
@@ -2138,7 +2146,9 @@ export const createDocmostClient = (config: DocmostConfig) => {
     const attempt = await openLive(editorPage.id);
     const live = 'live' in attempt ? attempt.live : undefined;
     try {
-      const document = live?.document ?? editorPage.content ?? { type: 'doc' };
+      // Opening the live document can take seconds, so the saved page is read again just before it is rewritten.
+      const document = live?.document ??
+        (await post('/pages/info', { pageId: editorPage.id }, editorPageSchema)).content ?? { type: 'doc' };
       const plan = planTableRows(document, input);
       const result = { table: plan.tableNumber, rowsAdded: plan.rows.length, columns: plan.columns };
       const { content: _content, ...pageFields } = editorPage;
@@ -2160,6 +2170,14 @@ export const createDocmostClient = (config: DocmostConfig) => {
           pageSchema,
         ),
       );
+      // Docmost without Redis answers a content update with success and writes nothing.
+      const written = (await post('/pages/info', { pageId: editorPage.id }, editorPageSchema)).content;
+      const writtenRows = tablesIn(written ?? { type: 'doc' }, input.heading)[plan.tableNumber - 1]?.content ?? [];
+      if (writtenRows.length < existingRows.length + plan.rows.length) {
+        throw new DocmostError(
+          `Docmost accepted the update but did not save it: table ${plan.tableNumber} has ${writtenRows.length} rows, not ${existingRows.length + plan.rows.length}. Nothing changed.`,
+        );
+      }
       return {
         page,
         ...result,
