@@ -1083,7 +1083,7 @@ const createServer = (): McpServer => {
           ),
       },
       outputSchema: movedPageOutput,
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
     ({ pageId, parentPageId, spaceId, copy }) =>
       runTool<typeof movedPageOutput>(async (client) => {

@@ -44,7 +44,7 @@ test('lists the 24 tools with their annotations and sends the instructions', asy
     create_page: { ...write, destructiveHint: false },
     update_page: { ...write, destructiveHint: true },
     replace_page_text: { ...write, destructiveHint: true },
-    move_page: { ...write, destructiveHint: false },
+    move_page: { ...write, destructiveHint: true },
     delete_page: { ...write, destructiveHint: true, idempotentHint: true },
     restore_page: { ...write, destructiveHint: true },
     list_comments: readOnly,
