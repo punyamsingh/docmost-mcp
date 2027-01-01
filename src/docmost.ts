@@ -18,6 +18,8 @@ import { unifiedDiff } from './diff.js';
 import { positionBetween } from './position.js';
 
 export const MAX_LIST_ITEMS = 1000;
+// Placing a page needs every sibling: a list cut at MAX_LIST_ITEMS can miss the anchor or the page next to it.
+export const MAX_PLACEMENT_SIBLINGS = 10_000;
 const PAGE_SIZE = 100;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -2518,11 +2520,22 @@ export const createDocmostClient = (config: DocmostConfig) => {
     excludePageId: string | undefined,
     placement: PagePlacement,
   ): Promise<string> => {
-    const siblings = (await listChildPages(target)).items.filter((sibling) => sibling.id !== excludePageId);
+    const where = 'parentPageId' in target ? 'under that parent' : 'at that space root';
+    const listed = await collectPages(
+      '/pages/sidebar-pages',
+      await sidebarBody(target),
+      treePageSchema,
+      MAX_PLACEMENT_SIBLINGS,
+    );
+    if (!listed.complete) {
+      throw new DocmostError(
+        `There are more than ${MAX_PLACEMENT_SIBLINGS} pages ${where}, too many to check where the page goes. Nothing changed.`,
+      );
+    }
+    const siblings = listed.items.filter((sibling) => sibling.id !== excludePageId);
     const ordered = [...siblings].sort((left, right) =>
       (left.position ?? '') < (right.position ?? '') ? -1 : left.position === right.position ? 0 : 1,
     );
-    const where = 'parentPageId' in target ? 'under that parent' : 'at that space root';
     const anchor = async (reference: string | undefined) => {
       if (reference === undefined) {
         return undefined;
