@@ -402,6 +402,13 @@ const pageOutput = z.looseObject({
     .describe('When the page was last saved; null after a live edit, which Docmost saves later.'),
 });
 
+const mentionsFailedOutput = z
+  .string()
+  .optional()
+  .describe(
+    'Set when the text was saved but its mentions were not made: the page then holds a placeholder where each mention belongs.',
+  );
+
 const updatedPageOutput = pageOutput.partial().extend({
   labels: z.array(z.string()).optional().describe("The page's labels after a label change."),
   section: z.string().optional().describe('Heading of the section that was changed.'),
@@ -414,6 +421,7 @@ const updatedPageOutput = pageOutput.partial().extend({
   columns: z.number().optional(),
   liveMerge: liveMergeOutput.optional(),
   liveMergeSkipped: liveMergeSkippedOutput,
+  mentionsFailed: mentionsFailedOutput,
 });
 
 const replacedTextOutput = pageOutput.extend({
@@ -421,9 +429,11 @@ const replacedTextOutput = pageOutput.extend({
   editedInPlace: z.boolean().describe('false when the whole body was rewritten from Markdown.'),
   liveMerge: liveMergeOutput,
   liveMergeSkipped: liveMergeSkippedOutput,
+  mentionsFailed: mentionsFailedOutput,
 });
 
 const createdPageOutput = pageOutput.extend({
+  mentionsFailed: mentionsFailedOutput,
   placementFailed: z
     .string()
     .optional()
@@ -434,6 +444,12 @@ const createdPageOutput = pageOutput.extend({
 
 const movedPageOutput = pageOutput.extend({
   subpagesCopied: z.number().optional(),
+  placementFailed: z
+    .string()
+    .optional()
+    .describe(
+      'Set when the page was moved to the other space but could not then be moved under the parent page or placed among its siblings.',
+    ),
   moveFailed: z
     .string()
     .optional()
@@ -1240,7 +1256,7 @@ const createServer = (): McpServer => {
     },
     ({ title, markdown, spaceId, parentPageId, icon, beforePageId, afterPageId }) =>
       runTool<typeof createdPageOutput>(async (client) => {
-        const { placementFailed, ...page } = await client.createPage({
+        const { placementFailed, mentionsFailed, ...page } = await client.createPage({
           title,
           markdown,
           spaceId,
@@ -1249,7 +1265,11 @@ const createServer = (): McpServer => {
           beforePageId,
           afterPageId,
         });
-        return { ...summarizePage(client, page), ...(placementFailed === undefined ? {} : { placementFailed }) };
+        return {
+          ...summarizePage(client, page),
+          ...(mentionsFailed === undefined ? {} : { mentionsFailed }),
+          ...(placementFailed === undefined ? {} : { placementFailed }),
+        };
       }),
   );
 
@@ -1363,7 +1383,7 @@ const createServer = (): McpServer => {
           if (markdown === undefined && title === undefined && icon === undefined) {
             throw new Error('Provide at least one of markdown, title, icon, addLabels or removeLabels.');
           }
-          const updatedPage = await client.updatePage({
+          const { mentionsFailed, ...updatedPage } = await client.updatePage({
             pageId,
             markdown,
             operation: operation ?? 'replace',
@@ -1371,7 +1391,7 @@ const createServer = (): McpServer => {
             icon,
             expectedUpdatedAt,
           });
-          return summarizePage(client, updatedPage);
+          return { ...summarizePage(client, updatedPage), ...(mentionsFailed === undefined ? {} : { mentionsFailed }) };
         }
         const sectionOperation = operation ?? 'replace';
         if (sectionOperation === 'delete' && markdown !== undefined) {
@@ -1468,10 +1488,14 @@ const createServer = (): McpServer => {
         if (!parentPageId && !spaceId && beforePageId === undefined && afterPageId === undefined) {
           throw new Error('Provide parentPageId or spaceId.');
         }
-        return summarizePage(
-          client,
-          await client.movePage({ pageId, parentPageId, spaceId, beforePageId, afterPageId }),
-        );
+        const { placementFailed, ...moved } = await client.movePage({
+          pageId,
+          parentPageId,
+          spaceId,
+          beforePageId,
+          afterPageId,
+        });
+        return { ...summarizePage(client, moved), ...(placementFailed === undefined ? {} : { placementFailed }) };
       }),
   );
 
