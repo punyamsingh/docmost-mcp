@@ -104,7 +104,15 @@ export type FakeFileTask = { id: string; status: string; errorMessage: string | 
 
 export type ImportMode = 'succeed' | 'fail' | 'hang';
 
-export type CollabMode = 'normal' | 'notFound' | 'neverSync' | 'rejectToken' | 'readOnly' | 'neverConfirm';
+// staleLoad: a connection opened after a REST write gets a document that does not hold that write yet.
+export type CollabMode =
+  | 'normal'
+  | 'notFound'
+  | 'neverSync'
+  | 'rejectToken'
+  | 'readOnly'
+  | 'neverConfirm'
+  | 'staleLoad';
 
 export const EMAIL = 'tester@example.test';
 export const PASSWORD = 'correct-password';
@@ -113,11 +121,24 @@ export const START_TIME = '2026-11-25T10:00:00.000Z';
 export const ACCOUNT: FakeMember = { id: 'user-1', name: 'Test Account' };
 export const WORKSPACE = { id: 'workspace-1', name: 'Test Workspace' };
 
-const paragraphsFrom = (markdown: string): EditorNode[] =>
+// With `emphasis`, *text* becomes its own italic text node, as a Markdown parser splits it.
+const paragraphsFrom = (markdown: string, emphasis = false): EditorNode[] =>
   markdown
     .split(/\n{2,}/)
     .filter((block) => block !== '')
-    .map((block) => ({ type: 'paragraph', content: [{ type: 'text', text: block }] }));
+    .map((block) => ({
+      type: 'paragraph',
+      content: emphasis
+        ? block
+            .split(/(\*[^*\s][^*]*\*)/)
+            .filter((piece) => piece !== '')
+            .map((piece) =>
+              /^\*[^*]+\*$/.test(piece)
+                ? { type: 'text', text: piece.slice(1, -1), marks: [{ type: 'italic' }] }
+                : { type: 'text', text: piece },
+            )
+        : [{ type: 'text', text: block }],
+    }));
 
 export const text = (value: string, marks?: EditorMark[]): EditorNode => ({
   type: 'text',
@@ -349,6 +370,7 @@ export const startFakeDocmost = async (
     watchedPageIds?: string[];
     sidebarPageSize?: number;
     sidebarWithoutUpdatedAt?: boolean;
+    markdownEmphasis?: boolean;
   } = {},
 ) => {
   const pages = initialPages.map((page) => structuredClone(page));
@@ -527,6 +549,9 @@ export const startFakeDocmost = async (
       if (collabMode === 'neverSync') {
         await hang();
       }
+      if (collabMode === 'staleLoad') {
+        return;
+      }
       const page = findPage(documentName.replace(/^page\./, ''));
       const unsaved = page ? unsavedStates.get(page.id) : undefined;
       if (unsaved !== undefined) {
@@ -597,7 +622,7 @@ export const startFakeDocmost = async (
       }
       page.markdown = editorToMarkdown(page.json);
     } else if (typeof body.content === 'string') {
-      const added = paragraphsFrom(body.content);
+      const added = paragraphsFrom(body.content, options.markdownEmphasis);
       const existing = page.json?.content ?? [];
       if (body.operation === 'append' || body.operation === 'prepend') {
         const isAppend = body.operation === 'append';
@@ -1020,6 +1045,8 @@ export const startFakeDocmost = async (
       if (body.format === 'json' && isEditorNode(body.content)) {
         page.json = body.content.type === 'doc' ? body.content : doc(body.content);
         page.markdown = editorToMarkdown(page.json);
+      } else if (typeof body.content === 'string' && options.markdownEmphasis) {
+        page.json = doc(...paragraphsFrom(body.content, true));
       }
       touch(page);
       pages.push(page);

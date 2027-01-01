@@ -785,16 +785,42 @@ const spliceMentionText = (
   return nodes.filter((child) => child.type !== 'text' || (child.text ?? '') !== '');
 };
 
+const MENTION_TOKEN = new RegExp(
+  `${MENTION_SENTINEL_START}([^${MENTION_SENTINEL_START}${MENTION_SENTINEL_END}]*)${MENTION_SENTINEL_END}`,
+  'g',
+);
+
+// Code holds no mentions: a token that Docmost's parser read as code goes back to the text that was written.
+const restoreTokenText = (node: EditorNode, members: Map<string, Member>): EditorNode => ({
+  ...node,
+  ...(node.text === undefined
+    ? {}
+    : {
+        text: node.text.replace(MENTION_TOKEN, (raw, key: string) => {
+          const member = members.get(key);
+          return member === undefined ? raw : `@[${member.name}]`;
+        }),
+      }),
+  ...(node.content === undefined ? {} : { content: node.content.map((child) => restoreTokenText(child, members)) }),
+});
+
+const hasMentionToken = (node: EditorNode, members: Map<string, Member>): boolean =>
+  [...(node.text ?? '').matchAll(MENTION_TOKEN)].some((match) => members.has(match[1] ?? '')) ||
+  (node.content ?? []).some((child) => hasMentionToken(child, members));
+
 const spliceMentions = (node: EditorNode, members: Map<string, Member>, creatorId: string | undefined): EditorNode => {
-  if (node.type === 'codeBlock' || node.content === undefined) {
+  if (node.type === 'codeBlock') {
+    return restoreTokenText(node, members);
+  }
+  if (node.content === undefined) {
     return node;
   }
   const content = node.content.flatMap((child) => {
-    const coded = (child.marks ?? []).some((mark) => mark.type === 'code');
-    if (child.type === 'text' && !coded) {
-      return spliceMentionText(child, members, creatorId);
+    if (child.type !== 'text') {
+      return [spliceMentions(child, members, creatorId)];
     }
-    return [spliceMentions(child, members, creatorId)];
+    const coded = (child.marks ?? []).some((mark) => mark.type === 'code');
+    return coded ? [restoreTokenText(child, members)] : spliceMentionText(child, members, creatorId);
   });
   const { content: _content, ...rest } = node;
   return { ...rest, ...(content.length > 0 ? { content } : {}) };
@@ -1635,14 +1661,134 @@ const mentionableText = (markdown: string): string => collectProse((keep) => map
 const mentionableCellText = (cell: string): string =>
   collectProse((keep) => mapInlineProse(cell.replaceAll('\r\n', '\n'), keep));
 
-const sentinelMarkdown = (markdown: string, members: Map<string, Member>): string =>
-  mapProse(markdown, (prose) =>
-    prose.replace(MENTION_PATTERN, (raw, name: string) =>
-      members.has(normalizeName(name)) ? `${MENTION_SENTINEL_START}${normalizeName(name)}${MENTION_SENTINEL_END}` : raw,
-    ),
+// Puts a token where each mention goes, for Docmost's own Markdown parser to carry into the text. A token is letters
+// and digits between two private-use characters: unlike a member's name it holds nothing the parser could read as
+// Markdown and split, and its random part keeps it apart from anything the page already holds.
+const sentinelMarkdown = (
+  markdown: string,
+  members: Map<string, Member>,
+): { markdown: string; tokens: Map<string, Member> } => {
+  const nonce = randomUUID().replaceAll('-', '').slice(0, 12);
+  const keys = new Map<string, string>();
+  const tokens = new Map<string, Member>();
+  const marked = mapProse(markdown, (prose) =>
+    prose.replace(MENTION_PATTERN, (raw, name: string) => {
+      const member = members.get(normalizeName(name));
+      if (member === undefined) {
+        return raw;
+      }
+      const key = keys.get(normalizeName(name)) ?? `${nonce}x${keys.size}`;
+      keys.set(normalizeName(name), key);
+      tokens.set(key, member);
+      return `${MENTION_SENTINEL_START}${key}${MENTION_SENTINEL_END}`;
+    }),
   );
+  return { markdown: marked, tokens };
+};
 
-const applyMentionSyntax = (markdown: string, labels: string[]): string => {
+// Inline Markdown that Docmost's parser reads and parseInline keeps as plain text: inline math, inline HTML,
+// character references, footnotes, highlights, bare links, links with a title, and reference links. A body holding
+// any of it goes to Docmost's parser, also when it mentions someone. A match that turns out to be plain text only
+// costs the second step that turns the tokens into mentions.
+const DOCMOST_ONLY_INLINE = [
+  /\$/,
+  /<(?!time data-type="date"|https?:\/\/|mailto:)[a-zA-Z/!]/,
+  /&(?:#\d+|#x[0-9a-f]+|[a-z][a-z0-9]*);/i,
+  /\[\^/,
+  /==/,
+  /(?<![<(])(?:https?:\/\/|www\.)/i,
+  /\]\((?![^()\s]+\))/,
+  /\]\[|^ {0,3}\[[^\]\n]+\]:/m,
+];
+
+const needsDocmostParser = (prose: string): boolean => DOCMOST_ONLY_INLINE.some((pattern) => pattern.test(prose));
+
+// One alternative per label, longest first, so a name that starts another is not matched in its place. `exported`
+// also accepts the backslash a Markdown export puts before punctuation.
+const labelAlternatives = (labels: string[], exported: boolean): string =>
+  [...labels]
+    .sort((left, right) => right.length - left.length)
+    .map((label) =>
+      [...label]
+        .map((character) => `${exported && ASCII_PUNCTUATION.test(character) ? '\\\\?' : ''}${escapeRegExp(character)}`)
+        .join(''),
+    )
+    .join('|');
+
+// Every place the page's text reads "@Label" for one of `labels`, in document order: the label where a mention node
+// stands, undefined where it is typed text. Docmost's Markdown export prints the two the same way.
+const mentionOccurrences = (root: EditorNode, labels: string[]): (string | undefined)[] => {
+  const pattern = new RegExp(`@(?:${labelAlternatives(labels, false)})`, 'g');
+  const occurrences: (string | undefined)[] = [];
+  const visit = (node: EditorNode) => {
+    const children = node.content ?? [];
+    if (node.type === 'codeBlock') {
+      return;
+    }
+    if (!children.some((child) => child.type === 'text' || child.type === 'mention')) {
+      children.forEach(visit);
+      return;
+    }
+    let run = '';
+    let marks: string | undefined;
+    const mentionAt = new Map<number, string>();
+    for (const child of children) {
+      const childMarks = JSON.stringify(child.marks ?? []);
+      // A change of marks prints as delimiters in Markdown, which end a name that runs across it.
+      if (marks !== undefined && childMarks !== marks) {
+        run += '\n';
+      }
+      marks = childMarks;
+      if (child.type === 'text') {
+        run += (child.marks ?? []).some((mark) => mark.type === 'code') ? '\n' : (child.text ?? '');
+      } else if (isCarriedUserMention(child)) {
+        mentionAt.set(run.length, mentionLabel(child));
+        run += `@${mentionLabel(child)}`;
+      } else {
+        run += '\n';
+      }
+    }
+    for (const match of run.matchAll(pattern)) {
+      occurrences.push(mentionAt.get(match.index));
+    }
+  };
+  visit(root);
+  return occurrences;
+};
+
+// Writes each mention node of `root` as @[Label] in the page's exported Markdown. The export prints a mention and
+// typed text that reads the same alike, so the two are told apart by their order in the editor document.
+const applyMentionSyntax = (markdown: string, root: EditorNode): string => {
+  const carried = carriedMentionLabels(root);
+  const labels = [...new Set(carried)];
+  if (labels.length === 0) {
+    return markdown;
+  }
+  const occurrences = mentionOccurrences(root, labels);
+  const pattern = new RegExp(`@(?:${labelAlternatives(labels, true)})`, 'g');
+  let seen = 0;
+  let aligned = true;
+  const marked = mapProse(markdown, (prose) =>
+    prose.replace(pattern, (raw) => {
+      const label = occurrences[seen];
+      seen += 1;
+      if (label === undefined) {
+        return raw;
+      }
+      const own = new RegExp(`^@(?:${labelAlternatives([label], true)})`).exec(raw);
+      if (own === null) {
+        aligned = false;
+        return raw;
+      }
+      return `@[${label}]${raw.slice(own[0].length)}`;
+    }),
+  );
+  // The export and the editor document do not line up when the export prints some text differently. Then the first
+  // place that reads like each mention is taken, in order.
+  return aligned && seen === occurrences.length ? marked : markMentionsInOrder(markdown, carried);
+};
+
+const markMentionsInOrder = (markdown: string, labels: string[]): string => {
   const pending = [...labels];
   return mapProse(markdown, (prose) => {
     let text = prose;
@@ -1662,6 +1808,20 @@ const applyMentionSyntax = (markdown: string, labels: string[]): string => {
     }
     return text;
   });
+};
+
+// The member each carried mention under `nodes` points to, by normalized label, one entry per mention.
+const storedMentions = (nodes: EditorNode[]): Map<string, Member[]> => {
+  const stored = new Map<string, Member[]>();
+  const visit = (node: EditorNode) => {
+    if (isCarriedUserMention(node)) {
+      const key = normalizeName(mentionLabel(node));
+      stored.set(key, [...(stored.get(key) ?? []), { id: stringAttr(node, 'entityId'), name: mentionLabel(node) }]);
+    }
+    node.content?.forEach(visit);
+  };
+  nodes.forEach(visit);
+  return stored;
 };
 
 export const normalizeHeading = (heading: string): string =>
@@ -1931,6 +2091,7 @@ export type EditPageResult = {
   editedInPlace: boolean;
   liveMerge: boolean;
   liveMergeSkipped?: string;
+  mentionsFailed?: string;
 };
 
 export type SectionOperation = 'replace' | 'append' | 'prepend' | 'delete';
@@ -2313,8 +2474,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
       return page;
     }
     const editor = await post('/pages/info', { pageId: page.id }, editorPageSchema);
-    const labels = editor.content ? carriedMentionLabels(editor.content) : [];
-    return labels.length === 0 ? page : { ...page, markdown: applyMentionSyntax(page.markdown, labels) };
+    return editor.content ? { ...page, markdown: applyMentionSyntax(page.markdown, editor.content) } : page;
   };
 
   const listPageHistory = (pageReference: string, limit: number, cursor?: string) =>
@@ -2604,74 +2764,108 @@ export const createDocmostClient = (config: DocmostConfig) => {
   };
 
   // `mentionable` is the text outside code, from mentionableText or mentionableCellText.
-  const mentionContext = async (mentionable: string, refused: string): Promise<MentionContext | undefined> => {
-    const members = await findMembers(mentionable, refused);
+  // `stored` holds the mentions of the text this write replaces: a name among them keeps the member it points to.
+  const mentionContext = async (
+    mentionable: string,
+    refused: string,
+    stored?: Map<string, Member[]>,
+  ): Promise<MentionContext | undefined> => {
+    const members = await findMembers(mentionable, refused, stored);
     return members.size === 0 ? undefined : { members, creatorId: await currentAccountId() };
   };
 
   const preparePageContent = async (
     markdown: string,
     refused: string,
+    stored?: Map<string, Member[]>,
   ): Promise<{ content: string | EditorNode; format: 'markdown' | 'json'; splice?: Map<string, Member> }> => {
-    const context = await mentionContext(mentionableText(markdown), refused);
+    const prose = mentionableText(markdown);
+    const context = await mentionContext(prose, refused, stored);
     if (context === undefined) {
       return { content: markdown, format: 'markdown' };
     }
-    try {
-      return { content: { type: 'doc', content: markdownToBlocks(markdown, context) }, format: 'json' };
-    } catch (error) {
-      if (!(error instanceof UnsupportedMarkdownError)) {
-        throw error;
+    if (!needsDocmostParser(prose)) {
+      try {
+        return { content: { type: 'doc', content: markdownToBlocks(markdown, context) }, format: 'json' };
+      } catch (error) {
+        if (!(error instanceof UnsupportedMarkdownError)) {
+          throw error;
+        }
       }
-      // Docmost's own Markdown parser keeps tables, images and callouts; the sentinels become mention nodes after.
-      return { content: sentinelMarkdown(markdown, context.members), format: 'markdown', splice: context.members };
     }
+    // Docmost's own Markdown parser keeps tables, images, callouts and math; the tokens become mention nodes after.
+    const { markdown: content, tokens } = sentinelMarkdown(markdown, context.members);
+    return { content, format: 'markdown', splice: tokens };
   };
 
-  const hasSentinel = (node: EditorNode): boolean =>
-    (node.text ?? '').includes(MENTION_SENTINEL_START) || (node.content ?? []).some(hasSentinel);
-
-  // Turns the sentinels just written into mention nodes. Through the live document only the blocks holding them
-  // change, merging with anyone editing; without it, the saved page is rewritten from its editor JSON.
-  const materializeMentions = async (pageId: string, members: Map<string, Member>): Promise<DocmostPage> => {
+  // Turns the tokens just written into mention nodes. Through the live document only the blocks holding them change,
+  // merging with anyone editing. Without it, or when it does not hold the tokens yet, the saved page is rewritten
+  // from its editor JSON. It fails when the tokens are in neither, so a page is not reported as done with one left.
+  const materializeMentions = async (pageId: string, tokens: Map<string, Member>): Promise<DocmostPage> => {
     const creatorId = await currentAccountId();
     const attempt = await openLive(pageId);
     if ('live' in attempt) {
       const { live } = attempt;
+      let spliced = false;
       try {
-        const blocks = (live.document.content ?? []).filter(hasSentinel);
+        const blocks = (live.document.content ?? []).filter((block) => hasMentionToken(block, tokens));
         if (blocks.length > 0) {
           live.transact(() => {
             for (const block of blocks) {
-              live.insertBlocks(block, [spliceMentions(block, members, creatorId)]);
+              live.insertBlocks(block, [spliceMentions(block, tokens, creatorId)]);
             }
             live.deleteBlocks(blocks);
           });
           await live.confirm(LIVE_CONFIRM_TIMEOUT_MS);
+          spliced = true;
         }
       } catch (error) {
         throw error instanceof LiveUnconfirmedError ? new DocmostError(error.message) : error;
       } finally {
         live.close();
       }
-      return getPage(pageId);
+      if (spliced) {
+        return getPage(pageId);
+      }
     }
     const editor = await post('/pages/info', { pageId }, editorPageSchema);
+    const content = editor.content ?? { type: 'doc' };
+    if (!hasMentionToken(content, tokens)) {
+      throw new DocmostError('Docmost did not return the text that was just written');
+    }
     return toPage(
       await post(
         '/pages/update',
-        {
-          pageId,
-          content: spliceMentions(editor.content ?? { type: 'doc' }, members, creatorId),
-          operation: 'replace',
-          format: 'json',
-        },
+        { pageId, content: spliceMentions(content, tokens, creatorId), operation: 'replace', format: 'json' },
         pageSchema,
       ),
     );
   };
 
-  const createPage = async (input: CreatePageInput): Promise<DocmostPage & { placementFailed?: string }> => {
+  // The text is saved before its mentions are made, so a failure here comes back with the page instead of as an
+  // error that would read as if nothing was written.
+  const withMentions = async (
+    saved: DocmostPage,
+    tokens: Map<string, Member> | undefined,
+  ): Promise<DocmostPage & { mentionsFailed?: string }> => {
+    if (tokens === undefined) {
+      return saved;
+    }
+    try {
+      return await materializeMentions(saved.id, tokens);
+    } catch (error) {
+      const reason = (error instanceof Error ? error.message : String(error)).replace(/\.$/, '');
+      const names = [...new Set([...tokens.values()].map((member) => `@[${member.name}]`))].join(', ');
+      return {
+        ...saved,
+        mentionsFailed: `The text was saved to page ${saved.id}, but its mentions were not made: ${reason}. A placeholder between the characters U+E000 and U+E001 stands where each of ${names} belongs. Do not repeat this call, which would write the text again: read the page and rewrite its body with update_page.`,
+      };
+    }
+  };
+
+  const createPage = async (
+    input: CreatePageInput,
+  ): Promise<DocmostPage & { placementFailed?: string; mentionsFailed?: string }> => {
     let { spaceId, parentPageId } = input;
     if (parentPageId) {
       const parentPage = await getPage(parentPageId);
@@ -2709,7 +2903,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
         pageSchema,
       ),
     );
-    const page = prepared.splice === undefined ? created : await materializeMentions(created.id, prepared.splice);
+    const page = await withMentions(created, prepared.splice);
     if (position === undefined) {
       return page;
     }
@@ -2722,7 +2916,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
         placementFailed: `The page was created at the end of its siblings and could not be moved into place: ${reason}`,
       };
     }
-    return getPage(page.id);
+    return page.mentionsFailed === undefined ? getPage(page.id) : page;
   };
 
   const openLive = async (pageId: string, readOnly = false): Promise<{ live: LiveDocument } | { skipped: string }> => {
@@ -2794,14 +2988,16 @@ export const createDocmostClient = (config: DocmostConfig) => {
     }
   };
 
-  const updatePage = async (input: UpdatePageInput): Promise<DocmostPage> => {
+  const updatePage = async (input: UpdatePageInput): Promise<DocmostPage & { mentionsFailed?: string }> => {
     const expectedTime = parseExpectedUpdatedAt(input.expectedUpdatedAt);
     const isReplace = input.markdown !== undefined && input.operation === 'replace';
+    let stored: Map<string, Member[]> | undefined;
     if (isReplace || expectedTime !== undefined) {
       const currentPage = await post('/pages/info', { pageId: normalizePageReference(input.pageId) }, editorPageSchema);
       refuseStaleWrite(currentPage, input.expectedUpdatedAt, expectedTime);
       if (isReplace) {
         refuseLossyRewrite(currentPage);
+        stored = storedMentions(currentPage.content ? [currentPage.content] : []);
         const attempt = await openLive(currentPage.id);
         if ('live' in attempt) {
           try {
@@ -2821,7 +3017,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
         ),
       );
     }
-    const prepared = await preparePageContent(input.markdown, 'Nothing changed.');
+    const prepared = await preparePageContent(input.markdown, 'Nothing changed.', stored);
     const page = toPage(
       await post(
         '/pages/update',
@@ -2836,7 +3032,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
         pageSchema,
       ),
     );
-    return prepared.splice === undefined ? page : materializeMentions(page.id, prepared.splice);
+    return withMentions(page, prepared.splice);
   };
 
   const editPage = async (input: EditPageInput): Promise<EditPageResult> => {
@@ -2859,18 +3055,33 @@ export const createDocmostClient = (config: DocmostConfig) => {
     }
   };
 
+  // The mentions in the body of the section a replace removes; none when the heading does not pick one section.
+  const sectionMentions = (document: EditorNode | null | undefined, heading: string) => {
+    try {
+      return storedMentions(findSectionBlocks(document ?? { type: 'doc' }, heading).body);
+    } catch {
+      return undefined;
+    }
+  };
+
   const editSection = async (input: EditSectionInput) => {
     const expectedTime = parseExpectedUpdatedAt(input.expectedUpdatedAt);
-    const mentions =
-      input.operation === 'delete'
-        ? undefined
-        : await mentionContext(mentionableText(input.markdown ?? ''), 'Nothing changed.');
-    const newBlocks = input.operation === 'delete' ? [] : markdownToBlocks(input.markdown ?? '', mentions);
-    if (input.operation !== 'delete' && newBlocks.length === 0) {
+    const markdown = input.markdown ?? '';
+    // Parsed once before any request, so Markdown a section cannot hold is refused first.
+    if (input.operation !== 'delete' && markdownToBlocks(markdown).length === 0) {
       throw new DocmostError('markdown has no content to write. Nothing changed.');
     }
     const editorPage = await post('/pages/info', { pageId: normalizePageReference(input.pageId) }, editorPageSchema);
     refuseStaleWrite(editorPage, input.expectedUpdatedAt, expectedTime);
+    const mentions =
+      input.operation === 'delete'
+        ? undefined
+        : await mentionContext(
+            mentionableText(markdown),
+            'Nothing changed.',
+            input.operation === 'replace' ? sectionMentions(editorPage.content, input.heading) : undefined,
+          );
+    const newBlocks = input.operation === 'delete' ? [] : markdownToBlocks(markdown, mentions);
     const attempt = await openLive(editorPage.id);
     const live = 'live' in attempt ? attempt.live : undefined;
     try {
@@ -3075,7 +3286,11 @@ export const createDocmostClient = (config: DocmostConfig) => {
     const latestPage = await post('/pages/info', { pageId: editorPage.id }, editorPageSchema);
     refuseLossyRewrite(latestPage, inPlaceReason);
     refuseUnsavedTyping(live, latestPage);
-    const prepared = await preparePageContent(bodyParts.join(newText), 'Nothing changed.');
+    const prepared = await preparePageContent(
+      bodyParts.join(newText),
+      'Nothing changed.',
+      storedMentions(latestPage.content ? [latestPage.content] : []),
+    );
     const written = toPage(
       await post(
         '/pages/update',
@@ -3083,14 +3298,33 @@ export const createDocmostClient = (config: DocmostConfig) => {
         pageSchema,
       ),
     );
-    const page = prepared.splice === undefined ? written : await materializeMentions(editorPage.id, prepared.splice);
-    return { page, replacements, editedInPlace: false };
+    const { mentionsFailed, ...page } = await withMentions(written, prepared.splice);
+    return { page, replacements, editedInPlace: false, ...(mentionsFailed === undefined ? {} : { mentionsFailed }) };
   };
 
-  const findMembers = async (text: string, refused: string): Promise<Map<string, Member>> => {
-    const names = [...new Set([...text.matchAll(MENTION_PATTERN)].map((match) => (match[1] ?? '').trim()))];
+  const findMembers = async (
+    text: string,
+    refused: string,
+    stored?: Map<string, Member[]>,
+  ): Promise<Map<string, Member>> => {
+    const written = [...text.matchAll(MENTION_PATTERN)].map((match) => (match[1] ?? '').trim());
+    const names = [...new Set(written)];
     const members = new Map<string, Member>();
     for (const name of names) {
+      // A name the replaced text already mentions keeps that account: looking it up again could hand the mention to
+      // another member who carries the name now.
+      const kept = stored?.get(normalizeName(name)) ?? [];
+      const [carried] = kept;
+      if (new Set(kept.map((member) => member.id)).size > 1) {
+        throw new DocmostError(
+          `Refused: the text being replaced mentions different members as "@[${carried?.name ?? name}]", and Markdown cannot tell them apart. ${refused}`,
+        );
+      }
+      const uses = written.filter((other) => normalizeName(other) === normalizeName(name)).length;
+      if (carried !== undefined && uses <= kept.length) {
+        members.set(normalizeName(name), carried);
+        continue;
+      }
       const { users = [] } = await post(
         '/search/suggest',
         { query: name, includeUsers: true, limit: MENTION_SEARCH_LIMIT },
@@ -3109,6 +3343,11 @@ export const createDocmostClient = (config: DocmostConfig) => {
           exactMatches.length === 0
             ? `Refused: no member is named "${name}"${closest.length > 0 ? `; closest: ${closest.join(', ')}` : ''}. ${refused}`
             : `Refused: ${exactMatches.length} members are named "${name}", so the mention is ambiguous. ${refused}`,
+        );
+      }
+      if (carried !== undefined && carried.id !== member.id) {
+        throw new DocmostError(
+          `Refused: the text being replaced mentions an account as "@[${carried.name}]" that is not the member now named that, and the new text mentions the name more often, so a new mention cannot be told from the one already there. ${refused}`,
         );
       }
       members.set(normalizeName(name), { id: member.id, name: member.name ?? name });
@@ -3326,7 +3565,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
       .sort()
       .at(-1);
 
-  const movePage = async (input: MovePageInput): Promise<DocmostPage> => {
+  const movePage = async (input: MovePageInput): Promise<DocmostPage & { placementFailed?: string }> => {
     const page = await getPage(input.pageId);
     const parentPage = input.parentPageId === undefined ? undefined : await getPage(input.parentPageId);
     if (parentPage && input.spaceId && input.spaceId !== parentPage.spaceId) {
@@ -3348,13 +3587,31 @@ export const createDocmostClient = (config: DocmostConfig) => {
           afterPageId: input.afterPageId,
         })
       : undefined;
-    if (spaceId !== page.spaceId) {
+    const transferred = spaceId !== page.spaceId;
+    if (transferred) {
       await post('/pages/move-to-space', { pageId: page.id, spaceId }, z.unknown());
     }
     const placeInParent = parentPage !== undefined || wantsPlacement || (explicitRoot && spaceId === page.spaceId);
     if (placeInParent) {
-      const position = placedPosition ?? positionAfter(await lastChildPosition(target, page.id));
-      await post('/pages/move', { pageId: page.id, parentPageId: parentId, position }, z.unknown());
+      try {
+        const position = placedPosition ?? positionAfter(await lastChildPosition(target, page.id));
+        await post('/pages/move', { pageId: page.id, parentPageId: parentId, position }, z.unknown());
+      } catch (error) {
+        if (!transferred) {
+          throw error;
+        }
+        // The transfer to the other space is done, so it is reported together with the step that failed after it.
+        const reason = error instanceof Error ? error.message : String(error);
+        const moved = await getPage(page.id).catch(() => ({ ...page, spaceId, parentPageId: null }));
+        const unfinished =
+          parentPage === undefined
+            ? 'could not be placed among the pages there'
+            : `could not be moved under ${parentPage.title ?? parentPage.id}`;
+        return {
+          ...moved,
+          placementFailed: `The page and its subpages were moved to space ${spaceId}, but ${unfinished}: ${reason}`,
+        };
+      }
     }
     return getPage(page.id);
   };
@@ -3414,17 +3671,15 @@ export const createDocmostClient = (config: DocmostConfig) => {
       return { page: toPage(copy), subpagesCopied };
     }
     try {
-      return {
-        page: await movePage({
-          pageId: copy.id,
-          ...(parentPage ? { parentPageId: parentPage.id } : {}),
-          ...(parentPage === undefined && input.spaceId !== undefined && input.spaceId !== page.spaceId
-            ? { spaceId: input.spaceId }
-            : {}),
-          ...placement,
-        }),
-        subpagesCopied,
-      };
+      const { placementFailed, ...moved } = await movePage({
+        pageId: copy.id,
+        ...(parentPage ? { parentPageId: parentPage.id } : {}),
+        ...(parentPage === undefined && input.spaceId !== undefined && input.spaceId !== page.spaceId
+          ? { spaceId: input.spaceId }
+          : {}),
+        ...placement,
+      });
+      return { page: moved, subpagesCopied, ...(placementFailed === undefined ? {} : { moveFailed: placementFailed }) };
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       return {
