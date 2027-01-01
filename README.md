@@ -34,7 +34,7 @@ Docmost's official MCP server and API keys are part of its paid Enterprise editi
 | `get_space` | Returns one space, with its description, visibility, member count, this account's role, whether this account watches it, and its home page |
 | `list_members` | Lists the workspace's members with names, emails and roles, optionally filtered by name or email |
 | `list_notifications` | Lists this account's notifications, newest first, with how many are still unread; `type` selects direct notices, page updates, or both |
-| `mark_notifications_read` | Marks notifications read by id, or all of them, and returns the unread count |
+| `mark_notifications_read` | Marks notifications read by id, or all of them whether seen or not, and returns the unread count |
 | `set_watch` | Watches or unwatches one page or one space |
 | `list_favorites` | Lists this account's favorites, newest first, on Docmost 0.80 and newer; `type` selects pages or spaces, and with `type` set `spaceId` keeps one space. Template favorites are included when Docmost returns them |
 | `update_favorite` | Adds or removes one favorite page or space; adding a favorite that already exists, or removing one that does not, changes nothing |
@@ -70,7 +70,7 @@ Every tool except `get_page` publishes an output schema and returns its result a
 
 `get_workspace` returns at most 1000 spaces and `list_pages` at most 1000 pages; a longer list comes with a note saying it was cut short. `list_pages` with `depth` walks the sidebar one level per request and nests the result, still within that 1000-page cap. The deepest level keeps `hasChildren` and does not include another `children` array.
 
-`beforePageId` and `afterPageId` on `create_page` and `move_page` place a page immediately before or after a sibling, using the same fractional position keys as Docmost's sidebar. Docmost's create endpoint has no position field, so a new page is appended and then moved. Giving both ids requires those two siblings to be next to each other.
+`beforePageId` and `afterPageId` on `create_page` and `move_page` place a page immediately before or after a sibling, using the same fractional position keys as Docmost's sidebar. Docmost's create endpoint has no position field, so a new page is appended and then moved. Giving both ids requires those two siblings to be next to each other. Placement reads every sibling of the destination, up to 10,000; with more than that it is refused, since the pages next to the sibling could not be checked.
 
 Pass the `updatedAt` from `get_page` as `expectedUpdatedAt` to `update_page`, and the change is refused if someone changed the page in the meantime. `replace_page_text` reads the current body itself, so it applies on top of other people's changes as long as the text still matches exactly once.
 
