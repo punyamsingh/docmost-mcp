@@ -749,92 +749,6 @@ const mentionNode = (member: Member, creatorId?: string): EditorNode => ({
 
 const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-const mapMarkdownLines = (markdown: string, mapLine: (line: string, fenced: boolean) => string): string => {
-  const lines = markdown.replaceAll('\r\n', '\n').split('\n');
-  let fence: string | undefined;
-  return lines
-    .map((line) => {
-      if (fence !== undefined) {
-        const closing = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line)?.[1];
-        const mapped = mapLine(line, true);
-        if (closing !== undefined && closing[0] === fence[0] && closing.length >= fence.length) {
-          fence = undefined;
-        }
-        return mapped;
-      }
-      const opening = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
-      if (opening !== undefined && /^ {0,3}(`{3,}|~{3,})[ \t]*([^`\s]*)[^`]*$/.test(line)) {
-        fence = opening;
-        return mapLine(line, true);
-      }
-      return mapLine(line, false);
-    })
-    .join('\n');
-};
-
-const maskInlineCode = (line: string): string => line.replace(/`+[^`]*`+/g, (span) => span.replaceAll('@[', '  '));
-
-// Code is not a mention, so a name written inside it is not looked up and is not turned into one.
-const mentionableText = (markdown: string): string =>
-  mapMarkdownLines(markdown, (line, fenced) => (fenced ? line.replaceAll('@[', '  ') : maskInlineCode(line)));
-
-const replaceProseMentions = (line: string, replace: (name: string) => string | undefined): string => {
-  const parts = line.split(/(`+[^`]*`+)/);
-  return parts
-    .map((part, index) => {
-      if (index % 2 === 1) {
-        return part;
-      }
-      return part.replace(/@\[([^\]\n]+)\]/g, (raw, name: string) => replace(name) ?? raw);
-    })
-    .join('');
-};
-
-const sentinelMarkdown = (markdown: string, members: Map<string, Member>): string =>
-  mapMarkdownLines(markdown, (line, fenced) =>
-    fenced
-      ? line
-      : replaceProseMentions(line, (name) => {
-          const member = members.get(normalizeName(name));
-          return member === undefined
-            ? undefined
-            : `${MENTION_SENTINEL_START}${normalizeName(name)}${MENTION_SENTINEL_END}`;
-        }),
-  );
-
-const applyMentionSyntax = (markdown: string, labels: string[]): string => {
-  const pending = [...labels];
-  return mapMarkdownLines(markdown, (line, fenced) => {
-    if (fenced || pending.length === 0) {
-      return line;
-    }
-    const parts = line.split(/(`+[^`]*`+)/);
-    return parts
-      .map((part, index) => {
-        if (index % 2 === 1 || pending.length === 0) {
-          return part;
-        }
-        let text = part;
-        let cursor = 0;
-        while (pending.length > 0) {
-          const label = pending[0] ?? '';
-          const pattern = new RegExp(`(?<![\\w@.])@${escapeRegExp(label)}(?![\\w@])`, 'g');
-          pattern.lastIndex = cursor;
-          const match = pattern.exec(text);
-          if (match === null) {
-            break;
-          }
-          const replacement = `@[${label}]`;
-          text = `${text.slice(0, match.index)}${replacement}${text.slice(match.index + match[0].length)}`;
-          cursor = match.index + replacement.length;
-          pending.shift();
-        }
-        return text;
-      })
-      .join('');
-  });
-};
-
 const spliceMentionText = (
   node: EditorNode,
   members: Map<string, Member>,
@@ -1292,6 +1206,14 @@ const leadingDate = (text: string): { date: string; length: number } | undefined
   return match?.[1] !== undefined && isCalendarDate(match[1]) ? { date: match[1], length: match[0].length } : undefined;
 };
 
+// The backtick run at `index` and where the run that closes its code span starts, or -1 when the backticks are plain
+// text. A span closes at the next run of the same length, so it can hold shorter runs and line breaks.
+const codeSpanAt = (text: string, index: number): { run: string; close: number } => {
+  const run = /^`+/.exec(text.slice(index))?.[0] ?? '`';
+  const close = text.indexOf(run, index + run.length);
+  return { run, close: close !== -1 && text[close + run.length] !== '`' ? close : -1 };
+};
+
 const parseInline = (text: string, marks: EditorMark[] = [], mentions?: MentionContext): EditorNode[] => {
   const nodes: EditorNode[] = [];
   let buffer = '';
@@ -1326,9 +1248,8 @@ const parseInline = (text: string, marks: EditorMark[] = [], mentions?: MentionC
       continue;
     }
     if (character === '`') {
-      const run = /^`+/.exec(text.slice(index))?.[0] ?? '`';
-      const close = text.indexOf(run, index + run.length);
-      if (close !== -1 && text[close + run.length] !== '`') {
+      const { run, close } = codeSpanAt(text, index);
+      if (close !== -1) {
         flush();
         const code = text.slice(index + run.length, close).replaceAll('\n', ' ');
         pushText(nodes, /^ .* $/.test(code) && code.trim() !== '' ? code.slice(1, -1) : code, [{ type: 'code' }]);
@@ -1434,9 +1355,12 @@ const startsBlock = (line: string): boolean =>
   QUOTE_LINE.test(line) ||
   LIST_LINE.test(line);
 
+const startsTable = (line: string, nextLine: string | undefined): boolean =>
+  line.includes('|') && nextLine !== undefined && nextLine.includes('-') && TABLE_DIVIDER.test(nextLine);
+
 const refuseUnsupportedLine = (line: string, nextLine: string | undefined) => {
   const trimmed = line.trim();
-  if (trimmed.includes('|') && nextLine !== undefined && nextLine.includes('-') && TABLE_DIVIDER.test(nextLine)) {
+  if (startsTable(line, nextLine)) {
     throw unsupportedMarkdown('tables');
   }
   if (trimmed.startsWith(':::')) {
@@ -1454,12 +1378,16 @@ const refuseUnsupportedLine = (line: string, nextLine: string | undefined) => {
   }
 };
 
-const parseList = (lines: string[], start: number, mentions?: MentionContext): [EditorNode, number] => {
+type ListItemLines = { start: number; cuts: number[]; checked: boolean };
+
+// Reads the list that starts at `start` without parsing its content: where each item starts, and how much of each of
+// its lines is indentation, marker or task box (`cuts`) rather than content.
+const readList = (lines: string[], start: number) => {
   const first = LIST_LINE.exec(lines[start] ?? '');
   const indent = first?.[1]?.length ?? 0;
   const ordered = /\d/.test(first?.[2] ?? '');
   const isTaskList = !ordered && TASK_TEXT.test(first?.[3] ?? '');
-  const items: EditorNode[] = [];
+  const items: ListItemLines[] = [];
   let index = start;
   while (index < lines.length) {
     const match = LIST_LINE.exec(lines[index] ?? '');
@@ -1467,7 +1395,13 @@ const parseList = (lines: string[], start: number, mentions?: MentionContext): [
       break;
     }
     const contentIndent = indent + (match[2]?.length ?? 1) + 1;
-    const itemLines = [match[3] ?? ''];
+    const task = isTaskList ? TASK_TEXT.exec(match[3] ?? '') : null;
+    const firstText = task === null ? (match[3] ?? '') : (task[2] ?? '');
+    const item: ListItemLines = {
+      start: index,
+      cuts: [(lines[index] ?? '').length - firstText.length],
+      checked: task?.[1] === 'x' || task?.[1] === 'X',
+    };
     index += 1;
     while (index < lines.length) {
       const line = lines[index] ?? '';
@@ -1476,36 +1410,50 @@ const parseList = (lines: string[], start: number, mentions?: MentionContext): [
         if (nextFilled === undefined || leadingSpaces(nextFilled) <= indent) {
           break;
         }
-        itemLines.push('');
+        item.cuts.push(line.length);
         index += 1;
         continue;
       }
       if (leadingSpaces(line) <= indent) {
         break;
       }
-      itemLines.push(line.slice(Math.min(leadingSpaces(line), contentIndent)));
+      item.cuts.push(Math.min(leadingSpaces(line), contentIndent));
       index += 1;
     }
-    const task = isTaskList ? TASK_TEXT.exec(itemLines[0] ?? '') : null;
-    if (task !== null) {
-      itemLines[0] = task[2] ?? '';
-    }
-    const body = parseBlocks(itemLines, mentions);
-    items.push({
-      type: isTaskList ? 'taskItem' : 'listItem',
-      ...(isTaskList ? { attrs: { checked: task?.[1] === 'x' || task?.[1] === 'X' } } : {}),
-      content: body[0]?.type === 'paragraph' ? body : [{ type: 'paragraph' }, ...body],
-    });
+    items.push(item);
   }
-  const startNumber = Number.parseInt(first?.[2] ?? '1', 10);
+  return { ordered, isTaskList, startNumber: Number.parseInt(first?.[2] ?? '1', 10), items, end: index };
+};
+
+const parseList = (lines: string[], start: number, mentions?: MentionContext): [EditorNode, number] => {
+  const { ordered, isTaskList, startNumber, items, end } = readList(lines, start);
   return [
     {
       type: ordered ? 'orderedList' : isTaskList ? 'taskList' : 'bulletList',
       ...(ordered ? { attrs: { start: startNumber } } : {}),
-      content: items,
+      content: items.map((item): EditorNode => {
+        const itemLines = item.cuts.map((cut, offset) => (lines[item.start + offset] ?? '').slice(cut));
+        const body = parseBlocks(itemLines, mentions);
+        return {
+          type: isTaskList ? 'taskItem' : 'listItem',
+          ...(isTaskList ? { attrs: { checked: item.checked } } : {}),
+          content: body[0]?.type === 'paragraph' ? body : [{ type: 'paragraph' }, ...body],
+        };
+      }),
     },
-    index,
+    end,
   ];
+};
+
+// The line that closes the fence opened with `marker`, searching from `from`; lines.length when nothing closes it.
+const closingFenceLine = (lines: string[], from: number, marker: string): number => {
+  for (let index = from; index < lines.length; index += 1) {
+    const closing = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(lines[index] ?? '')?.[1];
+    if (closing !== undefined && closing[0] === marker[0] && closing.length >= marker.length) {
+      return index;
+    }
+  }
+  return lines.length;
 };
 
 const parseBlocks = (lines: string[], mentions?: MentionContext): EditorNode[] => {
@@ -1520,19 +1468,9 @@ const parseBlocks = (lines: string[], mentions?: MentionContext): EditorNode[] =
     refuseUnsupportedLine(line, lines[index + 1]);
     const fence = FENCE_LINE.exec(line);
     if (fence?.[1] !== undefined) {
-      const marker = fence[1];
-      const codeLines: string[] = [];
-      index += 1;
-      while (index < lines.length) {
-        const closing = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(lines[index] ?? '')?.[1];
-        if (closing !== undefined && closing[0] === marker[0] && closing.length >= marker.length) {
-          index += 1;
-          break;
-        }
-        codeLines.push(lines[index] ?? '');
-        index += 1;
-      }
-      const code = codeLines.join('\n');
+      const close = closingFenceLine(lines, index + 1, fence[1]);
+      const code = lines.slice(index + 1, close).join('\n');
+      index = close + 1;
       blocks.push({
         type: 'codeBlock',
         attrs: { language: fence[2] === '' ? null : (fence[2] ?? null) },
@@ -1576,6 +1514,154 @@ const parseBlocks = (lines: string[], mentions?: MentionContext): EditorNode[] =
     blocks.push(textBlock('paragraph', paragraph.join('\n'), undefined, mentions));
   }
   return blocks;
+};
+
+// The mention scan: it hands the text outside code to `rewrite`, a line at a time, and puts the result back in place.
+// Looking names up, writing sentinels and rendering @[Full Name] all go through it, so they agree on what is code,
+// and it reads escapes and code spans the way parseInline does.
+const mapInlineProse = (text: string, rewrite: (prose: string) => string): string => {
+  const rewriteLines = (prose: string): string => prose.split('\n').map(rewrite).join('\n');
+  let mapped = '';
+  let proseStart = 0;
+  let index = 0;
+  while (index < text.length) {
+    const next = text[index + 1] ?? '';
+    if (text[index] === '\\' && (next === '\n' || (next !== '' && ASCII_PUNCTUATION.test(next)))) {
+      index += 2;
+      continue;
+    }
+    if (text[index] !== '`') {
+      index += 1;
+      continue;
+    }
+    const { run, close } = codeSpanAt(text, index);
+    if (close === -1) {
+      index += run.length;
+      continue;
+    }
+    mapped += `${rewriteLines(text.slice(proseStart, index))}${text.slice(index, close + run.length)}`;
+    index = close + run.length;
+    proseStart = index;
+  }
+  return `${mapped}${rewriteLines(text.slice(proseStart))}`;
+};
+
+// The same for whole Markdown, following the blocks parseBlocks makes: a fence is code wherever it stands, also in a
+// quote or a list item, and a code span can run over the lines of one paragraph. Returns one line for each line given.
+const mapProseLines = (lines: string[], rewrite: (prose: string) => string): string[] => {
+  const mapped: string[] = [];
+  // A quote or a list item: its lines are scanned without the part cut from the front of each, which is put back after.
+  const pushContainer = (container: string[], cuts: number[]) => {
+    const inner = mapProseLines(
+      container.map((line, offset) => line.slice(cuts[offset])),
+      rewrite,
+    );
+    mapped.push(...container.map((line, offset) => `${line.slice(0, cuts[offset])}${inner[offset] ?? ''}`));
+  };
+  let index = 0;
+  while (index < lines.length) {
+    const line = lines[index] ?? '';
+    if (line.trim() === '' || RULE_LINE.test(line)) {
+      mapped.push(line);
+      index += 1;
+      continue;
+    }
+    const fence = FENCE_LINE.exec(line)?.[1];
+    if (fence !== undefined) {
+      const end = Math.min(closingFenceLine(lines, index + 1, fence) + 1, lines.length);
+      mapped.push(...lines.slice(index, end));
+      index = end;
+      continue;
+    }
+    if (HEADING_LINE.test(line)) {
+      mapped.push(mapInlineProse(line, rewrite));
+      index += 1;
+      continue;
+    }
+    if (QUOTE_LINE.test(line)) {
+      let end = index;
+      while (end < lines.length && QUOTE_LINE.test(lines[end] ?? '')) {
+        end += 1;
+      }
+      const quoted = lines.slice(index, end);
+      pushContainer(
+        quoted,
+        quoted.map((quote) => quote.length - (QUOTE_LINE.exec(quote)?.[1] ?? '').length),
+      );
+      index = end;
+      continue;
+    }
+    if (LIST_LINE.test(line)) {
+      const list = readList(lines, index);
+      for (const item of list.items) {
+        pushContainer(lines.slice(item.start, item.start + item.cuts.length), item.cuts);
+      }
+      index = list.end;
+      continue;
+    }
+    let end = index + 1;
+    while (end < lines.length && (lines[end] ?? '').trim() !== '' && !startsBlock(lines[end] ?? '')) {
+      end += 1;
+    }
+    const paragraph = lines.slice(index, end);
+    // parseBlocks refuses a table and Docmost reads it row by row, so a code span there stays within its line.
+    const hasTable = paragraph.some((row, offset) => startsTable(row, lines[index + offset + 1]));
+    mapped.push(
+      ...(hasTable
+        ? paragraph.map((row) => mapInlineProse(row, rewrite))
+        : mapInlineProse(paragraph.join('\n'), rewrite).split('\n')),
+    );
+    index = end;
+  }
+  return mapped;
+};
+
+const mapProse = (markdown: string, rewrite: (prose: string) => string): string =>
+  mapProseLines(markdown.replaceAll('\r\n', '\n').split('\n'), rewrite).join('\n');
+
+const collectProse = (scan: (keep: (prose: string) => string) => void): string => {
+  const prose: string[] = [];
+  scan((text) => {
+    prose.push(text);
+    return text;
+  });
+  return prose.join('\n');
+};
+
+// Code is not a mention, so a name written inside it is not looked up and is not turned into one.
+const mentionableText = (markdown: string): string => collectProse((keep) => mapProse(markdown, keep));
+
+// A table cell is inline Markdown on its own, as planTableRows parses it: nothing carries from one cell to the next.
+const mentionableCellText = (cell: string): string =>
+  collectProse((keep) => mapInlineProse(cell.replaceAll('\r\n', '\n'), keep));
+
+const sentinelMarkdown = (markdown: string, members: Map<string, Member>): string =>
+  mapProse(markdown, (prose) =>
+    prose.replace(MENTION_PATTERN, (raw, name: string) =>
+      members.has(normalizeName(name)) ? `${MENTION_SENTINEL_START}${normalizeName(name)}${MENTION_SENTINEL_END}` : raw,
+    ),
+  );
+
+const applyMentionSyntax = (markdown: string, labels: string[]): string => {
+  const pending = [...labels];
+  return mapProse(markdown, (prose) => {
+    let text = prose;
+    let cursor = 0;
+    while (pending.length > 0) {
+      const label = pending[0] ?? '';
+      const pattern = new RegExp(`(?<![\\w@.])@${escapeRegExp(label)}(?![\\w@])`, 'g');
+      pattern.lastIndex = cursor;
+      const match = pattern.exec(text);
+      if (match === null) {
+        break;
+      }
+      const replacement = `@[${label}]`;
+      text = `${text.slice(0, match.index)}${replacement}${text.slice(match.index + match[0].length)}`;
+      cursor = match.index + replacement.length;
+      pending.shift();
+    }
+    return text;
+  });
 };
 
 export const normalizeHeading = (heading: string): string =>
@@ -2517,8 +2603,9 @@ export const createDocmostClient = (config: DocmostConfig) => {
     return accountId;
   };
 
-  const mentionContext = async (markdown: string, refused: string): Promise<MentionContext | undefined> => {
-    const members = await findMembers(mentionableText(markdown), refused);
+  // `mentionable` is the text outside code, from mentionableText or mentionableCellText.
+  const mentionContext = async (mentionable: string, refused: string): Promise<MentionContext | undefined> => {
+    const members = await findMembers(mentionable, refused);
     return members.size === 0 ? undefined : { members, creatorId: await currentAccountId() };
   };
 
@@ -2526,7 +2613,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
     markdown: string,
     refused: string,
   ): Promise<{ content: string | EditorNode; format: 'markdown' | 'json'; splice?: Map<string, Member> }> => {
-    const context = await mentionContext(markdown, refused);
+    const context = await mentionContext(mentionableText(markdown), refused);
     if (context === undefined) {
       return { content: markdown, format: 'markdown' };
     }
@@ -2775,7 +2862,9 @@ export const createDocmostClient = (config: DocmostConfig) => {
   const editSection = async (input: EditSectionInput) => {
     const expectedTime = parseExpectedUpdatedAt(input.expectedUpdatedAt);
     const mentions =
-      input.operation === 'delete' ? undefined : await mentionContext(input.markdown ?? '', 'Nothing changed.');
+      input.operation === 'delete'
+        ? undefined
+        : await mentionContext(mentionableText(input.markdown ?? ''), 'Nothing changed.');
     const newBlocks = input.operation === 'delete' ? [] : markdownToBlocks(input.markdown ?? '', mentions);
     if (input.operation !== 'delete' && newBlocks.length === 0) {
       throw new DocmostError('markdown has no content to write. Nothing changed.');
@@ -2850,7 +2939,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
       throw new DocmostError('rows is empty. Nothing changed.');
     }
     const expectedTime = parseExpectedUpdatedAt(input.expectedUpdatedAt);
-    const mentions = await mentionContext(input.rows.flat().join('\n'), 'Nothing changed.');
+    const mentions = await mentionContext(input.rows.flat().map(mentionableCellText).join('\n'), 'Nothing changed.');
     const editorPage = await post('/pages/info', { pageId: normalizePageReference(input.pageId) }, editorPageSchema);
     refuseStaleWrite(editorPage, input.expectedUpdatedAt, expectedTime);
     const attempt = await openLive(editorPage.id);

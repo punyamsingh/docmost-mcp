@@ -127,6 +127,33 @@ for (const mode of MODES) {
     assert.equal(rowsOf(saved()).length, 3);
   });
 
+  test(`[${mode}] scans each cell for mentions on its own, so backticks in one cell don't hide the next`, async (t) => {
+    const { add, saved } = await harness(t, mode);
+    const cells = (rowIndex: number) =>
+      (rowsOf(saved())[rowIndex]?.content ?? []).map((item) =>
+        (item.content?.[0]?.content ?? []).map((node) => (node.type === 'mention' ? node.attrs?.entityId : node)),
+      );
+
+    const { summary, text: output } = await add({
+      rows: [
+        ['```', '@[Priya Sharma]'],
+        ['open `', '@[Priya Sharma] `closed'],
+      ],
+    });
+    assert.ok(summary, output);
+    assert.deepEqual(cells(2), [[text('```')], [PRIYA.id]]);
+    assert.deepEqual(cells(3), [[text('open `')], [PRIYA.id, text(' `closed')]]);
+
+    const unknown = await add({ rows: [['```', '@[Nobody]']] });
+    assert.equal(unknown.isError, true, unknown.text);
+    assert.match(unknown.text, /no member is named "Nobody"/);
+    assert.equal(rowsOf(saved()).length, 4);
+
+    const code = await add({ rows: [['`@[Nobody]`', '``a ` @[Nobody]``']] });
+    assert.ok(code.summary, code.text);
+    assert.deepEqual(cells(4), [[text('@[Nobody]', [{ type: 'code' }])], [text('a ` @[Nobody]', [{ type: 'code' }])]]);
+  });
+
   test(`[${mode}] picks a table by number within a heading's section`, async (t) => {
     const twoTables = doc(
       heading('Calls'),
