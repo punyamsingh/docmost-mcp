@@ -3,8 +3,9 @@ type Change = { type: 'equal' | 'insert' | 'delete'; value: string };
 type DiffRow = {
   sign: ' ' | '+' | '-';
   text: string;
-  fromLine: number | null;
-  toLine: number | null;
+  // The row's line on each side. A row that one side lacks holds the line that follows it on that side.
+  fromLine: number;
+  toLine: number;
 };
 
 export type UnifiedDiff = {
@@ -115,17 +116,10 @@ const toRows = (changes: Change[]): DiffRow[] => {
   let fromLine = 1;
   let toLine = 1;
   for (const change of changes) {
-    if (change.type === 'equal') {
-      rows.push({ sign: ' ', text: change.value, fromLine, toLine });
-      fromLine += 1;
-      toLine += 1;
-    } else if (change.type === 'delete') {
-      rows.push({ sign: '-', text: change.value, fromLine, toLine: null });
-      fromLine += 1;
-    } else {
-      rows.push({ sign: '+', text: change.value, fromLine: null, toLine });
-      toLine += 1;
-    }
+    const sign = change.type === 'equal' ? ' ' : change.type === 'delete' ? '-' : '+';
+    rows.push({ sign, text: change.value, fromLine, toLine });
+    fromLine += sign === '+' ? 0 : 1;
+    toLine += sign === '-' ? 0 : 1;
   }
   return rows;
 };
@@ -149,12 +143,11 @@ const hunkRanges = (rows: DiffRow[], context: number): Array<[number, number]> =
 };
 
 const hunkHeader = (rows: DiffRow[]): string => {
-  const fromLines = rows.flatMap((row) => (row.fromLine === null ? [] : [row.fromLine]));
-  const toLines = rows.flatMap((row) => (row.toLine === null ? [] : [row.toLine]));
   const fromCount = rows.filter((row) => row.sign !== '+').length;
   const toCount = rows.filter((row) => row.sign !== '-').length;
-  const fromStart = fromCount === 0 ? (fromLines[0] ?? 1) - 1 : (fromLines[0] ?? 1);
-  const toStart = toCount === 0 ? (toLines[0] ?? 1) - 1 : (toLines[0] ?? 1);
+  // A side with no lines is placed after the line before the hunk, which is 0 at the start of the text.
+  const fromStart = (rows[0]?.fromLine ?? 1) - (fromCount === 0 ? 1 : 0);
+  const toStart = (rows[0]?.toLine ?? 1) - (toCount === 0 ? 1 : 0);
   return `@@ -${fromStart},${fromCount} +${toStart},${toCount} @@`;
 };
 
@@ -171,13 +164,12 @@ export const unifiedDiff = (
   const rows = toRows(boundedEditScript(from, to));
   const added = rows.filter((row) => row.sign === '+').length;
   const removed = rows.filter((row) => row.sign === '-').length;
-  const lines = ['--- from', '+++ to'];
+  const lines = ['--- from', '+++ to'].slice(0, options.maxLines);
   let truncated = false;
   let nextFromLine: number | null = null;
   const rememberCut = (pending: DiffRow[]) => {
     truncated = true;
-    const pendingFrom = pending.find((row) => row.fromLine !== null)?.fromLine;
-    nextFromLine = pendingFrom ?? (from.length === 0 ? 1 : from.length + 1);
+    nextFromLine = pending[0]?.fromLine ?? from.length + 1;
   };
 
   for (const [start, end] of hunkRanges(rows, options.context)) {
