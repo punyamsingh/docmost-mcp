@@ -230,6 +230,23 @@ test('an unknown, ambiguous or unconfirmable name is refused before a page is wr
   assert.equal(docmost.writes().length, writes);
 });
 
+test('a mention is written once Docmost recovers from a failed account lookup', async (t) => {
+  const { docmost, server } = await startHarness(t, [], { members: [PRIYA] });
+  const create = () =>
+    server.call('create_page', { title: 'Plan', markdown: 'Ask @[Priya Sharma] today.', spaceId: SPACE_ID });
+
+  docmost.failEndpoint('/users/me', 503, 'Service Unavailable');
+  refusal(await create(), /Docmost \/users\/me failed \(503\)/);
+  assert.equal(
+    docmost.requests.some((entry) => entry.endpoint === '/pages/create'),
+    false,
+  );
+
+  docmost.restoreEndpoint('/users/me');
+  const created = resultOf(await create());
+  assert.equal(mentionsIn(docmost.page(created.id)?.json).length, 1);
+});
+
 test('a mention is refused when the people search is full, since uniqueness cannot be confirmed', async (t) => {
   const others = Array.from({ length: 99 }, (_, index) => ({ id: `user-sam-${index}`, name: `Sam ${index}` }));
   const { docmost, server } = await startHarness(t, [], { members: [{ id: 'user-sam', name: 'Sam' }, ...others] });
