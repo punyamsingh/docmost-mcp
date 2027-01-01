@@ -27,3 +27,94 @@ test('a small change inside a long page matches the shared lines around it', () 
   assert.equal(result.removed, 1);
   assert.equal(result.diff, '--- from\n+++ to\n@@ -10001,1 +10001,1 @@\n-line 10000\n+changed');
 });
+
+// Applies a unified diff by its hunk headers alone, the way patch does, so a wrong position puts lines in the wrong place.
+const applyByHeaders = (before: string, diff: string): string => {
+  const source = before === '' ? [] : before.split('\n');
+  const output: string[] = [];
+  let index = 0;
+  for (const line of diff.split('\n').slice(2)) {
+    const header = /^@@ -(\d+),(\d+) \+(\d+),(\d+) @@$/.exec(line);
+    if (header) {
+      const [fromStart, fromCount, toStart, toCount] = header.slice(1).map(Number) as [number, number, number, number];
+      const hunkStart = fromCount === 0 ? fromStart : fromStart - 1;
+      assert.ok(hunkStart >= index, `hunk ${line} starts before the previous one ends`);
+      output.push(...source.slice(index, hunkStart));
+      index = hunkStart;
+      assert.equal(output.length, toCount === 0 ? toStart : toStart - 1, `to-side position of ${line}`);
+    } else if (line.startsWith('+')) {
+      output.push(line.slice(1));
+    } else {
+      assert.equal(source[index], line.slice(1), `from-side line ${index + 1}`);
+      if (line.startsWith(' ')) {
+        output.push(line.slice(1));
+      }
+      index += 1;
+    }
+  }
+  return [...output, ...source.slice(index)].join('\n');
+};
+
+test('a hunk with no lines on one side is placed after the line before it', () => {
+  const headerOf = (before: string, after: string) =>
+    unifiedDiff(before, after, { context: 0, maxLines: 50 }).diff.split('\n')[2];
+
+  assert.equal(headerOf('a\nb\nc', 'a\nX\nb\nc'), '@@ -1,0 +2,1 @@');
+  assert.equal(headerOf('a\nX\nb\nc', 'a\nb\nc'), '@@ -2,1 +1,0 @@');
+  assert.equal(headerOf('a\nb', 'a\nb\nX'), '@@ -2,0 +3,1 @@');
+  assert.equal(headerOf('b', 'X\nb'), '@@ -0,0 +1,1 @@');
+  assert.equal(headerOf('X\nb', 'b'), '@@ -1,1 +0,0 @@');
+  assert.equal(headerOf('', 'X'), '@@ -0,0 +1,1 @@');
+  assert.equal(headerOf('X', ''), '@@ -1,1 +0,0 @@');
+});
+
+test('a diff applies by its hunk headers at every context size', () => {
+  const cases: [string, string][] = [
+    ['a\nb\nc', 'a\nX\nb\nc'],
+    ['a\nX\nb\nc', 'a\nb\nc'],
+    ['a\nb\nc\nd\ne\nf\ng\nh', 'X\na\nb\nd\ne\nY\nZ\nf\ng'],
+    ['Alpha\nBeta\nGamma', 'Gamma\nAlpha\nBeta'],
+    ['', 'a\nb'],
+    ['a\nb', ''],
+    ['a\na\na\nb\na', 'a\nb\na\na\na\nc'],
+  ];
+  for (const [before, after] of cases) {
+    for (const context of [0, 1, 3]) {
+      const { diff } = unifiedDiff(before, after, { context, maxLines: 200 });
+      assert.equal(applyByHeaders(before, diff), after, `context ${context}: ${JSON.stringify([before, after])}`);
+    }
+  }
+});
+
+test('maxLines counts the two file header lines', () => {
+  const before = 'a\nb\nc';
+  const after = 'a\nX\nY\nb\nZ';
+  const whole = unifiedDiff(before, after, { context: 0, maxLines: 50 });
+  assert.equal(whole.truncated, false);
+  const wholeLines = whole.diff.split('\n');
+
+  for (let maxLines = 1; maxLines < wholeLines.length; maxLines += 1) {
+    const cut = unifiedDiff(before, after, { context: 0, maxLines });
+    assert.equal(cut.diff, wholeLines.slice(0, maxLines).join('\n'), `maxLines ${maxLines}`);
+    assert.equal(cut.truncated, true);
+    assert.deepEqual([cut.added, cut.removed], [whole.added, whole.removed]);
+    assert.equal(typeof cut.nextFromLine, 'number');
+  }
+  assert.deepEqual(unifiedDiff(before, after, { context: 0, maxLines: wholeLines.length }), whole);
+});
+
+test('a cut inside an insertion reports the from-side line the insertion sits before', () => {
+  const result = unifiedDiff('a\nb\nc', 'a\nX\nY\nb\nc', { context: 0, maxLines: 4 });
+
+  assert.equal(result.diff, '--- from\n+++ to\n@@ -1,0 +2,2 @@\n+X');
+  assert.equal(result.truncated, true);
+  assert.equal(result.nextFromLine, 2);
+
+  const atEnd = unifiedDiff('a', 'a\nX\nY', { context: 0, maxLines: 4 });
+  assert.equal(atEnd.nextFromLine, 2);
+  const inEmpty = unifiedDiff('', 'X\nY', { context: 0, maxLines: 4 });
+  assert.equal(inEmpty.nextFromLine, 1);
+  const afterDeletion = unifiedDiff('a\nb\nc', 'a\nX\nY\nc', { context: 0, maxLines: 4 });
+  assert.equal(afterDeletion.diff, '--- from\n+++ to\n@@ -2,1 +2,2 @@\n-b');
+  assert.equal(afterDeletion.nextFromLine, 3);
+});
