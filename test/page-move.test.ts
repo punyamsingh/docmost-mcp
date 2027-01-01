@@ -254,6 +254,39 @@ test('move_page with copy places the copy after a sibling, and a cross-space mov
   );
 });
 
+test('a move into another space that cannot then be placed reports the transfer it made', async (t) => {
+  const { docmost, server } = await startHarness(t, [
+    makePage({ id: 'a', position: 'a0aaa' }),
+    makePage({ id: 'b', position: 'a1aaa' }),
+    makePage({ id: 'q1', spaceId: OTHER_SPACE_ID, position: 'a5aaa' }),
+    makePage({ id: 'q2', spaceId: OTHER_SPACE_ID, title: 'Target', position: 'a6aaa' }),
+  ]);
+  docmost.rejectMoves(400, 'position is taken');
+
+  const placed = await server.call('move_page', { pageId: 'a', spaceId: OTHER_SPACE_ID, beforePageId: 'q1' });
+  assert.equal(placed.isError, false, placed.text);
+  assert.equal(placed.structured?.spaceId, OTHER_SPACE_ID);
+  assert.match(
+    String(placed.structured?.placementFailed),
+    /^The page and its subpages were moved to space space-2, but could not be placed among the pages there: .*position is taken/,
+  );
+  assert.equal(docmost.page('a')?.spaceId, OTHER_SPACE_ID);
+
+  const nested = await server.call('move_page', { pageId: 'b', parentPageId: 'q2' });
+  assert.equal(nested.isError, false, nested.text);
+  assert.match(
+    String(nested.structured?.placementFailed),
+    /^The page and its subpages were moved to space space-2, but could not be moved under Target: /,
+  );
+  assert.equal(docmost.page('b')?.spaceId, OTHER_SPACE_ID);
+  assert.equal(docmost.page('b')?.parentPageId, null);
+
+  // Nothing was done before a move inside one space fails, so that stays an error.
+  const sameSpace = await server.call('move_page', { pageId: 'q1', afterPageId: 'q2' });
+  assert.equal(sameSpace.isError, true);
+  assert.match(sameSpace.text, /position is taken/);
+});
+
 test('a move needs a destination, and a parent outside the given space is refused', async (t) => {
   const { docmost, server } = await startHarness(t, [
     makePage({ id: 'p1' }),
