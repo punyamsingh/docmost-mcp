@@ -734,14 +734,14 @@ const createServer = (): McpServer => {
     {
       title: 'Mark Docmost notifications read',
       description:
-        'Marks the given notifications read, or every notification when all is true, and returns how many are still unread.',
+        'Marks the given notifications read and returns how many are still unread. Pass notificationIds for the ones that were acted on. all marks every notification read, including ones on later pages of list_notifications and ones that arrived since it was called, so use it only to clear the whole inbox.',
       inputSchema: {
         notificationIds: z
           .array(z.string().min(1))
           .min(1)
           .optional()
           .describe('Notification ids from list_notifications.'),
-        all: z.boolean().optional().describe('Mark every notification read.'),
+        all: z.boolean().optional().describe('Mark every notification read, seen or not.'),
       },
       outputSchema: markedNotificationsOutput,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
