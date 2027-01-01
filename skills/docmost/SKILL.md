@@ -1,24 +1,24 @@
 ---
 name: docmost
-description: "Read, search, write and review Opraite's Docmost (docs.opraite.pt) with the docmost MCP server (CodigoDidatico/docmost-mcp): research recipe, safe edits, comments, page placement."
+description: "Read, search, write and review a self-hosted Docmost wiki with the docmost MCP server (@punyamsingh/docmost-mcp): research recipe, safe edits, comments, page placement."
 ---
 
-# Docmost (docs.opraite.pt)
+# Docmost
 
-Server: Docmost (Community edition). MCP: `CodigoDidatico/docmost-mcp`. It signs in as a real account: every edit shows under that account in page history. Never print credentials or tokens.
+Server: Docmost (Community edition). MCP: `@punyamsingh/docmost-mcp`. It signs in as a real account: every edit shows under that account in page history. Never print credentials or tokens.
 
 ## Spaces
-Always search all three: Product Team `PT`, Development Team `DT`, AI Team `AI`.
+`get_workspace` lists the spaces. Search every space that could hold the topic, not only the first one that answers.
 
 ## Research
-1. `find_pages` per space (`spaceId`), not workspace-wide only; 2-3 query variants (EN + PT terms).
+1. `find_pages` per space (`spaceId`), not workspace-wide only; 2-3 query variants (synonyms, and each language the wiki is written in).
 2. `get_page` each hit (`outline` first on long pages); record title, URL, `updatedAt`.
 3. `list_comments` (`includeResolved` when history matters). Open threads = open questions; cite them.
 4. Claim looks stale: `list_page_history`, then `diff_page_versions` (`fromHistoryId`, optional `toHistoryId`; without it, against the current page) to see what changed and who changed it.
-5. Cross-check Linear and repo `docs/` when relevant. Report each source with its date.
+5. Cross-check other sources the user names (an issue tracker, a repository's docs) when relevant. Report each source with its date.
 
 ## Writing
-- Content in EN, concise. Never repeat the title as a leading `#` heading.
+- Write in the language the wiki already uses, concisely. Never repeat the title as a leading `#` heading.
 - Always `get_page` first and edit that; never rewrite from memory.
 - Small change: `replace_page_text` with text copied exactly from `get_page` (merges live with open editors).
 - One section: `update_page` with `heading` (replace, append, prepend, delete).

@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   build:
-    name: Build docmost-opraite.mcpb
+    name: Build docmost-mcp.mcpb
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7.0.1
@@ -27,6 +27,6 @@ jobs:
 
       - uses: actions/upload-artifact@v7.0.2
         with:
-          name: docmost-opraite-mcpb
-          path: dist/docmost-opraite.mcpb
+          name: docmost-mcp-mcpb
+          path: dist/docmost-mcp.mcpb
           if-no-files-found: error

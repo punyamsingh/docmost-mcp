@@ -1,7 +1,7 @@
 <!-- agents-md-profile: minimal -->
 # docmost-mcp
 
-TypeScript MCP server for a self-hosted Docmost wiki. Requires Node >= 22.18.0. This tree is CodigoDidatico/docmost-mcp, a public fork of punyamsingh/docmost-mcp. It is published as @punyamsingh/docmost-mcp. Tools, limits, and environment variables: [README.md](README.md). How an agent should use the wiki: [skills/docmost/SKILL.md](skills/docmost/SKILL.md).
+TypeScript MCP server for a self-hosted Docmost wiki. Requires Node >= 22.18.0. This repository is punyamsingh/docmost-mcp, published on npm as @punyamsingh/docmost-mcp. Tools, limits, and environment variables: [README.md](README.md). How an agent should use the wiki: [skills/docmost/SKILL.md](skills/docmost/SKILL.md).
 
 ## Dev Setup
 
@@ -27,15 +27,11 @@ TypeScript MCP server for a self-hosted Docmost wiki. Requires Node >= 22.18.0. 
 - ESM, strict TypeScript, and `noUncheckedIndexedAccess`. Imports in `src/` use a `.js` extension. Imports in `test/` use `.ts`.
 - Parse Docmost payloads with Zod in `src/docmost.ts`. Register tools only in `src/index.ts`.
 - Stdout is the MCP transport. `src/index.ts` assigns `console.log` to `console.error`. Write diagnostics to stderr.
+- Put agent approval rules in `skills/docmost/SKILL.md` or the client config. Leave them out of the server.
 - Pull request titles match `type: lowercase description` with no trailing period. Types: feat, fix, perf, refactor, docs, test, ci, build, chore, revert. A scope is optional, as in `docs(agents): add agents file`.
 
 ## Layout
 
 - `src/docmost.ts` is the HTTP client and Markdown/editor conversion. `src/collab.ts` applies live Yjs edits. `src/diff.ts` diffs revisions. `src/http.ts` serves Streamable HTTP. `src/config.ts` reads env, `.env`, and the session cache. `src/position.ts` computes sidebar order.
-- Desktop bundle: `mcpb/` and `scripts/build-mcpb.sh`. Opraite install note: `docs/opraite-install.md`.
-
-## Fork
-
-- Keep diffs easy to rebase onto upstream. A pull request to punyamsingh/docmost-mcp needs an explicit maintainer request.
-- Put agent approval rules in `skills/docmost/SKILL.md` or the client config. Leave them out of the server.
-- `.github/workflows/publish.yml` releases @punyamsingh/docmost-mcp. `scripts/protect-repo.sh` leaves that workflow disabled here. Leave it disabled.
+- Desktop bundle: `mcpb/` and `scripts/build-mcpb.sh`. Claude Desktop install guide: `docs/claude-desktop-install.md`.
+- `.github/workflows/publish.yml` releases @punyamsingh/docmost-mcp to npm and the MCP Registry on a push to `main` with a new `package.json` version. Keep `version` the same in `package.json`, `server.json` and `mcpb/manifest.json`.
