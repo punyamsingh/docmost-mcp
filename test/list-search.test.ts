@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { SPACE_ID, makePage } from './fake-docmost.ts';
+import { EMAIL, SPACE_ID, makePage } from './fake-docmost.ts';
 import { startHarness } from './helpers.ts';
 
 const manyPages = (count: number) => Array.from({ length: count }, (_, index) => makePage({ id: `p${index + 1}` }));
@@ -99,7 +99,7 @@ test('list_pages never returns more than the cap, even from a batch larger than 
   assert.equal(note, 'first 1000 pages only; the rest were not fetched]');
 });
 
-test('get_space returns one space with its role and home page', async (t) => {
+test('get_workspace with spaceId returns that space with its role and home page', async (t) => {
   const { docmost, server } = await startHarness(t, [makePage({ id: 'home', title: 'Start here' })], {
     spaces: [
       {
@@ -115,9 +115,11 @@ test('get_space returns one space with its role and home page', async (t) => {
     ],
   });
 
-  const result = await server.call('get_space', { spaceId: SPACE_ID });
+  const result = await server.call('get_workspace', { spaceId: SPACE_ID });
   assert.equal(result.isError, false, result.text);
-  assert.deepEqual(JSON.parse(result.text), {
+  assert.deepEqual(Object.keys(JSON.parse(result.text)), ['workspace', 'account', 'space']);
+  assert.equal(JSON.parse(result.text).account.email, EMAIL);
+  assert.deepEqual(JSON.parse(result.text).space, {
     id: SPACE_ID,
     name: 'General',
     slug: 'general',
@@ -136,7 +138,7 @@ test('get_space returns one space with its role and home page', async (t) => {
   });
   assert.deepEqual(result.structured, JSON.parse(result.text));
 
-  const missing = await server.call('get_space', { spaceId: 'missing' });
+  const missing = await server.call('get_workspace', { spaceId: 'missing' });
   assert.equal(missing.isError, true);
   assert.match(missing.text, /Space not found/);
 });
@@ -245,7 +247,7 @@ test('space writes refuse a bad slug or an empty update before calling Docmost',
   assert.equal(badSlug.isError, true);
   const empty = await server.call('update_space', { spaceId: SPACE_ID });
   assert.equal(empty.isError, true);
-  assert.equal(empty.text, 'Provide at least one of name, slug or description.');
+  assert.equal(empty.text, 'Provide at least one of name, slug, description, watching or favorite.');
   assert.equal(docmost.requests.filter((entry) => entry.endpoint.startsWith('/spaces/')).length, 0);
 });
 

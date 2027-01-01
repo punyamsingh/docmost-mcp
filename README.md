@@ -30,21 +30,17 @@ Docmost's official MCP server and API keys are part of its paid Enterprise editi
 
 | Tool | What it does |
 |---|---|
-| `get_workspace` | Returns the workspace with its member count, the account the server is signed in as with its email and role, and the spaces it can see with their ids and whether this account watches each one |
-| `get_space` | Returns one space, with its description, visibility, member count, this account's role, whether this account watches it, and its home page |
+| `get_workspace` | Returns the workspace with its member count, the account the server is signed in as with its email and role, and the spaces it can see with their ids and whether this account watches each one; with `spaceId`, returns that one space in place of the list, with its description, visibility, member count, this account's role, whether this account watches it, and its home page |
 | `list_members` | Lists the workspace's members with names, emails and roles, optionally filtered by name or email |
 | `list_notifications` | Lists this account's notifications, newest first, with how many are still unread; `type` selects direct notices, page updates, or both |
 | `mark_notifications_read` | Marks notifications read by id, or all of them whether seen or not, and returns the unread count |
-| `set_watch` | Watches or unwatches one page or one space |
 | `list_favorites` | Lists this account's favorites, newest first, on Docmost 0.80 and newer; `type` selects pages or spaces, and with `type` set `spaceId` keeps one space. Template favorites are included when Docmost returns them |
-| `update_favorite` | Adds or removes one favorite page or space; adding a favorite that already exists, or removing one that does not, changes nothing |
 | `create_space` | Creates a space with a name and slug; needs a workspace admin |
-| `update_space` | Renames a space or changes its slug or description; needs space admin rights |
+| `update_space` | Renames a space or changes its slug or description, which needs space admin rights; or, in a call of its own, watches or unwatches the space with `watching`, or adds it to or removes it from this account's favorites with `favorite` |
 | `list_pages` | Lists the root pages of a space, or the children of a page, with each page's `updatedAt` on Docmost 0.97 and newer; `depth` nests the tree that many levels |
 | `find_pages` | Finds pages by full-text `query`, by `label` (Docmost 0.90 and newer) or in a space's trash with `inTrash`; with none of those, lists recently updated pages; optionally within one space, paged by `cursor` |
-| `get_page` | Returns a page as Markdown, 500 lines at a time by default, with its id, space, parent, URL, `updatedAt`, the path of pages above it and, on Docmost 0.90 and newer, its labels; or one heading's `section`; or, with `outline`, only its headings and their line numbers; with `historyId`, reads a saved revision instead |
+| `get_page` | Returns a page as Markdown, 500 lines at a time by default, with its id, space, parent, URL, `updatedAt`, the path of pages above it and, on Docmost 0.90 and newer, its labels; or one heading's `section`; or, with `outline`, only its headings and their line numbers; with `historyId`, reads a saved revision instead; with `diffFrom`, returns a line-by-line unified diff of the Markdown from that revision to the current page, or to the revision in `historyId` |
 | `list_page_history` | Lists a page's saved revisions, newest first, with author, contributors and time |
-| `diff_page_versions` | Compares two revisions, or a revision with the current page, as a line-by-line unified diff of their Markdown |
 | `list_page_links` | Lists the pages linking to a page, or the pages it links to, on Docmost 0.90 and newer |
 | `create_page` | Creates a page from Markdown, at a space root or under a parent page, optionally immediately before or after a sibling |
 | `update_page` | Replaces, appends to or prepends to a page body, or with `heading` only that heading's section, which can also be deleted; with `rows`, adds rows to a table in place; can rename the page or change its icon; in a call of their own, adds and removes labels by name |
@@ -64,7 +60,7 @@ Docmost's official MCP server and API keys are part of its paid Enterprise editi
 
 Every tool that takes a page accepts a page id, a slug id, or the page URL copied from the browser.
 
-`list_favorites` pages with `cursor`. Docmost applies `spaceId` only when `type` is set, so a space filter needs `type` too. `update_favorite` turns `favorite` true into an add and false into a remove, and either one is safe to repeat.
+`list_favorites` pages with `cursor`. Docmost applies `spaceId` only when `type` is set, so a space filter needs `type` too. `update_page` and `update_space` turn `favorite` true into an add and false into a remove, and either one is safe to repeat. `watching` and `favorite` each take a call of their own, with only the page or space id, so one call makes one change.
 
 Every tool except `get_page` publishes an output schema and returns its result as structured content as well as JSON text. `get_page` returns text only, because some clients give the model just the structured half, where a page's Markdown would arrive as one escaped JSON string.
 
@@ -227,7 +223,7 @@ Set `DOCMOST_READ_ONLY=true` to offer only the tools that leave Docmost unchange
 - `delete_comment` checks a thread for replies just before deleting it. A reply posted in the moment between that check and the delete is deleted with the thread, because Docmost's delete can't be made conditional.
 - The HTTP transport is stateless: it keeps no MCP sessions, so it sends no server-initiated notifications and serves no `GET` stream.
 - A `find_pages` search offers a `nextCursor` only when a full page of results came back. Docmost drops pages the account can't open after counting, so a short page can still have more results after it.
-- Docmost returns revisions only as editor JSON, so `get_page` converts them to Markdown itself when reading one. Footnotes become `[^n]` definitions, tabs become `####` headings, link previews become links, a pages-by-label block becomes its heading, and a recently-updated block becomes `[recently updated pages]`. A synced block's source is rendered in place, and a reference to one elsewhere is `[synced block from page <id>]` rather than the source body. Diagrams and other embeds come back as a link or are left out. `diff_page_versions` diffs those Markdown renderings, so a change Markdown cannot show, such as colour or a comment highlight, may not appear. The current page body still comes from Docmost's own Markdown export.
+- Docmost returns revisions only as editor JSON, so `get_page` converts them to Markdown itself when reading one. Footnotes become `[^n]` definitions, tabs become `####` headings, link previews become links, a pages-by-label block becomes its heading, and a recently-updated block becomes `[recently updated pages]`. A synced block's source is rendered in place, and a reference to one elsewhere is `[synced block from page <id>]` rather than the source body. Diagrams and other embeds come back as a link or are left out. `get_page` with `diffFrom` diffs those Markdown renderings, so a change Markdown cannot show, such as colour or a comment highlight, may not appear. The current page body still comes from Docmost's own Markdown export.
 - Accounts with MFA need `DOCMOST_AUTH_TOKEN`, which has to be copied again from a browser whenever the session expires.
 - When the collaboration websocket can't be reached, `replace_page_text` falls back to writing the saved page. Docmost saves what people type 10 to 45 seconds after they type it, so in that case text typed in that window by someone with the page open can be lost.
 - Docmost's import task doesn't record the pages it created, so `import_pages` takes the space's new root pages as the import's. A root page someone else creates in that space during the import is reported, and moved under `parentPageId`, with it.

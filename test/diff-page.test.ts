@@ -65,10 +65,10 @@ test('diffs a text edit, an added block and a removed block against another revi
   ]);
 
   const { header, diff } = resultOf(
-    await server.call('diff_page_versions', {
+    await server.call('get_page', {
       pageId: `${docmost.url}/p/page-Sp1`,
-      fromHistoryId: 'h-old',
-      toHistoryId: 'h-new',
+      diffFrom: 'h-old',
+      historyId: 'h-new',
     }),
   );
   assert.deepEqual(header, {
@@ -102,14 +102,12 @@ test('a title-only change has an empty diff, and identical bodies report no adde
     }),
   ]);
 
-  const titleOnly = resultOf(
-    await server.call('diff_page_versions', { pageId: 'p1', fromHistoryId: 'h-old', toHistoryId: 'h-same' }),
-  );
+  const titleOnly = resultOf(await server.call('get_page', { pageId: 'p1', diffFrom: 'h-old', historyId: 'h-same' }));
   assert.equal(titleOnly.header.titleChanged, false);
   assert.deepEqual(titleOnly.header.stats, { added: 0, removed: 0 });
   assert.equal(titleOnly.diff, '');
 
-  const renamed = resultOf(await server.call('diff_page_versions', { pageId: 'p1', fromHistoryId: 'h-old' }));
+  const renamed = resultOf(await server.call('get_page', { pageId: 'p1', diffFrom: 'h-old' }));
   assert.equal(renamed.header.titleChanged, true);
   assert.equal(renamed.header.to.historyId, 'current');
   assert.equal(renamed.header.to.title, 'After');
@@ -135,13 +133,13 @@ test('a moved block is a removal plus an addition, and context can be zero', asy
   ]);
 
   const { header, diff } = resultOf(
-    await server.call('diff_page_versions', { pageId: 'p1', fromHistoryId: 'h-old', toHistoryId: 'h-new', context: 0 }),
+    await server.call('get_page', { pageId: 'p1', diffFrom: 'h-old', historyId: 'h-new', context: 0 }),
   );
   assert.deepEqual(header.stats, { added: 1, removed: 1 });
   assert.equal(diff, ['--- from', '+++ to', '@@ -1,0 +2,1 @@', '+Gamma', '@@ -4,1 +4,0 @@', '-Gamma'].join('\n'));
 });
 
-test('omitting toHistoryId diffs the revision against the current page', async (t) => {
+test('without historyId the revision is diffed against the current page', async (t) => {
   const { docmost, server } = await startHarness(t, [
     makePage({
       id: 'p1',
@@ -152,7 +150,7 @@ test('omitting toHistoryId diffs the revision against the current page', async (
     }),
   ]);
 
-  const { header, diff } = resultOf(await server.call('diff_page_versions', { pageId: 'Sp1', fromHistoryId: 'h-old' }));
+  const { header, diff } = resultOf(await server.call('get_page', { pageId: 'Sp1', diffFrom: 'h-old' }));
   assert.equal(header.to.historyId, 'current');
   assert.equal(header.to.createdAt, '2026-11-25T10:00:00.000Z');
   assert.equal(header.to.title, 'Current');
@@ -164,7 +162,7 @@ test('omitting toHistoryId diffs the revision against the current page', async (
   );
 });
 
-test('maxLines cuts the diff and reports the from-side line to continue from', async (t) => {
+test('limit cuts the diff and reports the from-side line to continue from', async (t) => {
   const lines = Array.from({ length: 12 }, (_, index) => paragraph(text(`line ${index}`)));
   const changed = lines.map((line, index) => (index === 6 ? paragraph(text('changed')) : line));
   const { server } = await startHarness(t, [
@@ -178,12 +176,12 @@ test('maxLines cuts the diff and reports the from-side line to continue from', a
   ]);
 
   const { header, diff } = resultOf(
-    await server.call('diff_page_versions', {
+    await server.call('get_page', {
       pageId: 'p1',
-      fromHistoryId: 'h-old',
-      toHistoryId: 'h-new',
+      diffFrom: 'h-old',
+      historyId: 'h-new',
       context: 1,
-      maxLines: 4,
+      limit: 4,
     }),
   );
   assert.equal(header.truncated, true);
@@ -203,16 +201,38 @@ test('a revision from another page, the same revision twice, and an unknown revi
     makePage({ id: 'p2', history: [revision('h2', '2026-11-20T10:00:00.000Z', 'Two', paragraph(text('B')))] }),
   ]);
 
-  const otherPage = await server.call('diff_page_versions', { pageId: 'p2', fromHistoryId: 'h1', toHistoryId: 'h2' });
+  const otherPage = await server.call('get_page', { pageId: 'p2', diffFrom: 'h1', historyId: 'h2' });
   assert.equal(otherPage.isError, true);
   assert.equal(otherPage.text, 'Revision h1 belongs to another page, not p2.');
 
-  const same = await server.call('diff_page_versions', { pageId: 'p1', fromHistoryId: 'h1', toHistoryId: 'h1' });
+  const same = await server.call('get_page', { pageId: 'p1', diffFrom: 'h1', historyId: 'h1' });
   assert.equal(same.isError, true);
   assert.equal(same.text, 'Revision h1 cannot be compared with itself.');
 
-  const missing = await server.call('diff_page_versions', { pageId: 'p1', fromHistoryId: 'missing' });
+  const missing = await server.call('get_page', { pageId: 'p1', diffFrom: 'missing' });
   assert.equal(missing.isError, true);
   assert.match(missing.text, /Page history not found/);
   assert.equal(docmost.requests.filter((entry) => entry.endpoint === '/pages/history/info').length, 2);
+});
+
+test('a diff takes no window arguments, and context needs diffFrom', async (t) => {
+  const { docmost, server } = await startHarness(t, [
+    makePage({ id: 'p1', history: [revision('h1', '2026-11-20T10:00:00.000Z', 'One', paragraph(text('A')))] }),
+  ]);
+
+  for (const extra of [{ offset: 2 }, { section: 'Setup' }, { outline: true }]) {
+    const refused = await server.call('get_page', { pageId: 'p1', diffFrom: 'h1', ...extra });
+    assert.equal(refused.isError, true, JSON.stringify(extra));
+    assert.equal(
+      refused.text,
+      'diffFrom returns a diff, which takes historyId, context and limit, not offset, section or outline.',
+    );
+  }
+  const stray = await server.call('get_page', { pageId: 'p1', context: 2 });
+  assert.equal(stray.isError, true);
+  assert.equal(stray.text, 'context sets the lines kept around each change of a diff, so it needs diffFrom.');
+  assert.deepEqual(
+    docmost.requests.filter((entry) => entry.endpoint.startsWith('/pages/')),
+    [],
+  );
 });
