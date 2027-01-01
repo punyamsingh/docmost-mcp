@@ -368,3 +368,133 @@ test('a heading that is itself a mention can be updated by the text get_page sho
   assert.equal(saved?.content?.[1]?.content?.[0]?.text, 'Updated.');
   assert.equal(mentionsIn(saved?.content?.[0]).length, 1);
 });
+
+const codeBlock = (value: string): EditorNode => ({
+  type: 'codeBlock',
+  attrs: { language: null },
+  content: [text(value)],
+});
+
+const TABLE = '| Name |\n| --- |\n| Ada |';
+
+const lookups = (docmost: { requests: { endpoint: string; body: Record<string, unknown> }[] }) =>
+  docmost.requests.filter((entry) => entry.endpoint === '/search/suggest').map((entry) => entry.body.query);
+
+const lastCreated = (docmost: { requests: { endpoint: string; body: Record<string, unknown> }[] }) =>
+  docmost.requests.filter((entry) => entry.endpoint === '/pages/create').at(-1)?.body.content;
+
+test('@[text] in a fence inside a blockquote or a list item is code when written and when read', async (t) => {
+  const stored = mention('Priya Sharma', PRIYA.id);
+  const { docmost, server } = await startHarness(
+    t,
+    [
+      makePage({
+        id: 'p1',
+        markdown: '> ```\n> @Priya Sharma\n> ```\n\n- ```\n  @Priya Sharma\n  ```\n\nAsk @Priya Sharma.',
+        json: doc(
+          { type: 'blockquote', content: [codeBlock('@Priya Sharma')] },
+          {
+            type: 'bulletList',
+            content: [{ type: 'listItem', content: [{ type: 'paragraph' }, codeBlock('@Priya Sharma')] }],
+          },
+          paragraph(text('Ask '), stored, text('.')),
+        ),
+      }),
+    ],
+    { members: [PRIYA] },
+  );
+  const fences = '> ```\n> @[Nobody]\n> ```\n\n- ```\n  @[Not A Person]\n  ```';
+
+  const created = resultOf(
+    await server.call('create_page', {
+      title: 'Plan',
+      markdown: `${fences}\n\nAsk @[Priya Sharma].`,
+      spaceId: SPACE_ID,
+    }),
+  );
+  assert.deepEqual(lookups(docmost), ['Priya Sharma']);
+  const saved = docmost.page(created.id)?.json;
+  assert.deepEqual(saved?.content?.[0], { type: 'blockquote', content: [codeBlock('@[Nobody]')] });
+  assert.deepEqual(saved?.content?.[1]?.content?.[0]?.content, [{ type: 'paragraph' }, codeBlock('@[Not A Person]')]);
+  assert.equal(mentionsIn(saved).length, 1);
+
+  // A table goes to Docmost's own Markdown parser, so the mention is marked in the Markdown that is sent.
+  resultOf(
+    await server.call('create_page', {
+      title: 'Table',
+      markdown: `${TABLE}\n\n> \`\`\`\n> @[Priya Sharma]\n> \`\`\`\n\nAsk @[Priya Sharma].`,
+      spaceId: SPACE_ID,
+    }),
+  );
+  assert.equal(
+    lastCreated(docmost),
+    `${TABLE}\n\n> \`\`\`\n> @[Priya Sharma]\n> \`\`\`\n\nAsk \uE000priya sharma\uE001.`,
+  );
+
+  assert.equal(
+    await bodyOf(server, 'p1'),
+    '> ```\n> @Priya Sharma\n> ```\n\n- ```\n  @Priya Sharma\n  ```\n\nAsk @[Priya Sharma].',
+  );
+});
+
+test('a code span runs to a backtick run of its own length, over single backticks and a line break', async (t) => {
+  const stored = mention('Priya Sharma', PRIYA.id);
+  const code = (value: string) => text(value, [{ type: 'code' }]);
+  const { docmost, server } = await startHarness(
+    t,
+    [
+      makePage({
+        id: 'p1',
+        markdown: 'Run ``echo ` @Priya Sharma`` and ask @Priya Sharma.',
+        json: doc(paragraph(text('Run '), code('echo ` @Priya Sharma'), text(' and ask '), stored, text('.'))),
+      }),
+    ],
+    { members: [PRIYA] },
+  );
+
+  const created = resultOf(
+    await server.call('create_page', {
+      title: 'Plan',
+      markdown: 'Run ``echo ` @[Nobody]`` and `first\n@[Not A Person] second`, then ask @[Priya Sharma].',
+      spaceId: SPACE_ID,
+    }),
+  );
+  assert.deepEqual(lookups(docmost), ['Priya Sharma']);
+  const inline = docmost.page(created.id)?.json?.content?.[0]?.content ?? [];
+  assert.deepEqual(
+    inline.map((node) => (node.type === 'mention' ? node.attrs?.label : node)),
+    [
+      text('Run '),
+      code('echo ` @[Nobody]'),
+      text(' and '),
+      code('first @[Not A Person] second'),
+      text(', then ask '),
+      'Priya Sharma',
+      text('.'),
+    ],
+  );
+
+  resultOf(
+    await server.call('create_page', {
+      title: 'Table',
+      markdown: `${TABLE}\n\nRun \`\`echo \` @[Priya Sharma]\`\` and \`first\n@[Priya Sharma] second\`, then ask @[Priya Sharma].`,
+      spaceId: SPACE_ID,
+    }),
+  );
+  assert.equal(
+    lastCreated(docmost),
+    `${TABLE}\n\nRun \`\`echo \` @[Priya Sharma]\`\` and \`first\n@[Priya Sharma] second\`, then ask \uE000priya sharma\uE001.`,
+  );
+
+  // Docmost reads a table row by row, so a stray backtick in one row does not reach into the next.
+  resultOf(
+    await server.call('create_page', {
+      title: 'Rows',
+      markdown: '| Name |\n| --- |\n| Ada ` |\n| @[Priya Sharma] ` |',
+      spaceId: SPACE_ID,
+    }),
+  );
+  assert.equal(lastCreated(docmost), '| Name |\n| --- |\n| Ada ` |\n| \uE000priya sharma\uE001 ` |');
+
+  assert.equal(await bodyOf(server, 'p1'), 'Run ``echo ` @Priya Sharma`` and ask @[Priya Sharma].');
+});
