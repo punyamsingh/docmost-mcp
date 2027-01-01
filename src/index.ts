@@ -84,6 +84,7 @@ const summarizeLinkedPage = (client: DocmostClient, page: DocmostLinkedPage) => 
 });
 
 const DEFAULT_LINE_LIMIT = 500;
+const DEFAULT_DIFF_LINES = 400;
 const MAX_WINDOW_CHARACTERS = 100_000;
 
 const splitLines = (markdown: string) => (markdown === '' ? [] : markdown.split('\n'));
@@ -275,8 +276,16 @@ const memberOutput = z.looseObject({
 const workspaceOutput = z.looseObject({
   workspace: z.looseObject({ id: z.string(), name: z.string().nullable(), memberCount: z.number().nullable() }),
   account: memberOutput,
-  spaces: z.array(spaceOutput),
+  spaces: z.array(spaceOutput).optional().describe('The spaces this account can see. Absent when spaceId is given.'),
+  space: spaceDetailsOutput.optional().describe('The space asked for with spaceId.'),
   note: z.string().optional().describe('Set when the list of spaces was cut short.'),
+});
+
+const updatedSpaceOutput = spaceOutput.partial().extend({
+  favorite: z
+    .boolean()
+    .optional()
+    .describe("Whether the space is among this account's favorites, after a favorite change."),
 });
 
 const memberListOutput = z.looseObject({ members: z.array(memberOutput), nextCursor: nextCursorOutput });
@@ -331,25 +340,8 @@ const foundPagesOutput = z.looseObject({
   nextCursor: nextCursorOutput,
 });
 
-const diffVersionOutput = z.looseObject({
-  historyId: z.string(),
-  createdAt: z.string().nullable(),
-  title: z.string().nullable(),
-});
-
-const diffPageVersionsOutput = z.looseObject({
-  pageId: z.string(),
-  from: diffVersionOutput.extend({ author: z.string().nullable() }),
-  to: diffVersionOutput,
-  titleChanged: z.boolean(),
-  stats: z.looseObject({ added: z.number(), removed: z.number() }),
-  truncated: z.boolean(),
-  nextFromLine: z
-    .number()
-    .nullable()
-    .describe('From-side line where the diff was cut; null when the whole diff is included.'),
-  diff: z.string().describe('Unified diff of the two Markdown renderings; empty when the bodies match.'),
-});
+// get_page has no output schema, so the diff it returns with diffFrom is typed by the client.
+type PageDiff = Awaited<ReturnType<DocmostClient['diffPageVersions']>>;
 
 const pageHistoryOutput = z.looseObject({
   revisions: z.array(
@@ -422,6 +414,11 @@ const updatedPageOutput = pageOutput.partial().extend({
   liveMerge: liveMergeOutput.optional(),
   liveMergeSkipped: liveMergeSkippedOutput,
   mentionsFailed: mentionsFailedOutput,
+  watching: z.boolean().optional().describe('Whether this account watches the page, after a watching change.'),
+  favorite: z
+    .boolean()
+    .optional()
+    .describe("Whether the page is among this account's favorites, after a favorite change."),
 });
 
 const replacedTextOutput = pageOutput.extend({
@@ -605,7 +602,7 @@ const createServer = (): McpServer => {
     {
       instructions: readOnly
         ? 'Read-only Docmost wiki access: the tools that change Docmost are turned off. Every page argument accepts a page id, slug id or page URL.'
-        : 'Docmost wiki access. Every page argument accepts a page id, slug id or page URL. Read a page with get_page before changing it. Compare two revisions with diff_page_versions. For small changes use replace_page_text with text copied exactly from get_page output. To rewrite, add to or remove the part of a page under one heading, use update_page with heading. To add rows to a table, use update_page with rows. For whole-body rewrites use update_page with operation replace and pass the updatedAt from your read as expectedUpdatedAt. To undo changes, find the revision with list_page_history and pass its historyId to restore_page. Markdown bodies must not repeat the page title as a leading # heading. In page Markdown and comments, @[Full Name] mentions one member. To comment on a sentence, pass create_comment a quote copied from get_page.',
+        : 'Docmost wiki access. Every page argument accepts a page id, slug id or page URL. Read a page with get_page before changing it. To see what changed since a revision, pass its historyId to get_page as diffFrom. For small changes use replace_page_text with text copied exactly from get_page output. To rewrite, add to or remove the part of a page under one heading, use update_page with heading. To add rows to a table, use update_page with rows. For whole-body rewrites use update_page with operation replace and pass the updatedAt from your read as expectedUpdatedAt. To undo changes, find the revision with list_page_history and pass its historyId to restore_page. Markdown bodies must not repeat the page title as a leading # heading. In page Markdown and comments, @[Full Name] mentions one member. To comment on a sentence, pass create_comment a quote copied from get_page.',
     },
   );
   if (readOnly) {
@@ -624,13 +621,27 @@ const createServer = (): McpServer => {
     {
       title: 'Get the Docmost workspace',
       description:
-        'Returns the workspace with its member count, the account this server is signed in as with its email and role, and the spaces that account can see with the space ids the other tools take. Each space says whether this account is watching it, when the server supports space watches.',
-      inputSchema: {},
+        "Returns the workspace with its member count, the account this server is signed in as with its email and role, and the spaces that account can see with the space ids the other tools take. Each space says whether this account is watching it, when the server supports space watches. With spaceId, returns that one space in place of the list, with its description, visibility, member count, this account's role, whether this account is watching it, and its home page; any member of the space can read it.",
+      inputSchema: {
+        spaceId: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Return this one space with its details, in place of the list of spaces.'),
+      },
       outputSchema: workspaceOutput,
       annotations: readOnlyAnnotations,
     },
-    () =>
+    ({ spaceId }) =>
       runTool<typeof workspaceOutput>(async (client) => {
+        if (spaceId !== undefined) {
+          const [{ user, workspace }, space] = await Promise.all([client.getCurrentUser(), client.getSpace(spaceId)]);
+          return {
+            workspace: { id: workspace.id, name: workspace.name ?? null, memberCount: workspace.memberCount ?? null },
+            account: { id: user.id, name: user.name ?? null, email: user.email ?? null, role: user.role ?? null },
+            space,
+          };
+        }
         const [{ user, workspace }, spaces, watchedSpaceIds] = await Promise.all([
           client.getCurrentUser(),
           client.listSpaces(),
@@ -646,19 +657,6 @@ const createServer = (): McpServer => {
           ...(spaces.complete ? {} : { note: `first ${MAX_LIST_ITEMS} spaces only; the rest were not fetched` }),
         };
       }),
-  );
-
-  server.registerTool(
-    'get_space',
-    {
-      title: 'Get a Docmost space',
-      description:
-        "Returns one space by id, with its description, visibility, member count, this account's role, whether this account is watching it, and its home page. Any member of the space can read it.",
-      inputSchema: { spaceId: z.string().min(1).describe('Space id from get_workspace.') },
-      outputSchema: spaceDetailsOutput,
-      annotations: readOnlyAnnotations,
-    },
-    ({ spaceId }) => runTool<typeof spaceDetailsOutput>((client) => client.getSpace(spaceId)),
   );
 
   server.registerTool(
@@ -721,12 +719,6 @@ const createServer = (): McpServer => {
 
   const markedNotificationsOutput = z.looseObject({ unreadCount: z.number() });
 
-  const watchOutput = z.looseObject({
-    pageId: z.string().optional(),
-    spaceId: z.string().optional(),
-    watching: z.boolean(),
-  });
-
   server.registerTool(
     'list_notifications',
     {
@@ -771,29 +763,6 @@ const createServer = (): McpServer => {
       }),
   );
 
-  server.registerTool(
-    'set_watch',
-    {
-      title: 'Watch or unwatch a Docmost page or space',
-      description:
-        'Starts or stops notifications for one page or one space. A page accepts an id, slug id or page URL. Watching a space needs permission to read the space settings.',
-      inputSchema: {
-        pageId: pageReferenceSchema.optional().describe('Page to watch or unwatch.'),
-        spaceId: z.string().min(1).optional().describe('Space id from get_workspace.'),
-        watching: z.boolean().describe('True to watch, false to stop watching.'),
-      },
-      outputSchema: watchOutput,
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    ({ pageId, spaceId, watching }) =>
-      runTool<typeof watchOutput>(async (client) => {
-        if ((pageId === undefined) === (spaceId === undefined)) {
-          throw new Error('Pass pageId or spaceId, and not both.');
-        }
-        return client.setWatch({ pageId, spaceId, watching });
-      }),
-  );
-
   const favoriteOutput = z.looseObject({
     type: z.string(),
     id: z.string().describe('Id of the favorited page, space or template.'),
@@ -810,13 +779,6 @@ const createServer = (): McpServer => {
   const favoriteListOutput = z.looseObject({
     favorites: z.array(favoriteOutput),
     nextCursor: nextCursorOutput,
-  });
-
-  const favoriteUpdateOutput = z.looseObject({
-    type: z.enum(['page', 'space']),
-    pageId: z.string().optional(),
-    spaceId: z.string().optional(),
-    favorite: z.boolean(),
   });
 
   const favoriteTypeSchema = z.enum(['page', 'space']);
@@ -845,33 +807,6 @@ const createServer = (): McpServer => {
   );
 
   server.registerTool(
-    'update_favorite',
-    {
-      title: 'Add or remove a Docmost favorite',
-      description:
-        'Adds or removes one favorite for the signed-in account. type page takes pageId, a page id, slug id or page URL; type space takes spaceId. favorite true adds it and false removes it. Adding a favorite that already exists, or removing one that does not, succeeds and changes nothing. Needs Docmost 0.80 or newer.',
-      inputSchema: {
-        type: favoriteTypeSchema.describe('page or space.'),
-        pageId: pageReferenceSchema.optional().describe('Page to favorite or unfavorite. Required when type is page.'),
-        spaceId: z.string().min(1).optional().describe('Space id from get_workspace. Required when type is space.'),
-        favorite: z.boolean().describe('True to add the favorite, false to remove it.'),
-      },
-      outputSchema: favoriteUpdateOutput,
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    ({ type, pageId, spaceId, favorite }) =>
-      runTool<typeof favoriteUpdateOutput>((client) => {
-        if (type === 'page' && (pageId === undefined || spaceId !== undefined)) {
-          throw new Error('A page favorite takes pageId and not spaceId.');
-        }
-        if (type === 'space' && (spaceId === undefined || pageId !== undefined)) {
-          throw new Error('A space favorite takes spaceId and not pageId.');
-        }
-        return client.updateFavorite({ type, pageId, spaceId, favorite });
-      }),
-  );
-
-  server.registerTool(
     'create_space',
     {
       title: 'Create a Docmost space',
@@ -894,20 +829,47 @@ const createServer = (): McpServer => {
     {
       title: 'Update a Docmost space',
       description:
-        "Renames a space or changes its slug or description, which needs space admin rights; a new slug changes the space's URL.",
+        "Renames a space or changes its slug or description, which needs space admin rights; a new slug changes the space's URL. In a call of its own, watching starts or stops this account's notifications for the space, and favorite adds the space to this account's favorites or removes it.",
       inputSchema: {
         spaceId: z.string().min(1).describe('Space id from get_workspace.'),
         name: z.string().min(2).max(100).optional().describe('New space name.'),
         slug: spaceSlugSchema.optional(),
         description: z.string().optional().describe('New description; an empty string clears it.'),
+        watching: z
+          .boolean()
+          .optional()
+          .describe(
+            'True to watch the space, false to stop, in a call with only spaceId. Needs permission to read the space settings.',
+          ),
+        favorite: z
+          .boolean()
+          .optional()
+          .describe(
+            "True to add the space to this account's favorites, false to remove it, in a call with only spaceId. Repeating it changes nothing. Needs Docmost 0.80 or newer.",
+          ),
       },
-      outputSchema: spaceOutput,
+      outputSchema: updatedSpaceOutput,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
-    ({ spaceId, name, slug, description }) =>
-      runTool<typeof spaceOutput>(async (client) => {
+    ({ spaceId, name, slug, description, watching, favorite }) =>
+      runTool<typeof updatedSpaceOutput>(async (client) => {
+        if (watching !== undefined || favorite !== undefined) {
+          if (
+            (watching !== undefined && favorite !== undefined) ||
+            [name, slug, description].some((value) => value !== undefined)
+          ) {
+            throw new Error(
+              'Set watching or favorite in an update_space call with only spaceId and that one field. Nothing changed.',
+            );
+          }
+          if (watching !== undefined) {
+            return { id: spaceId, watching: (await client.setWatch({ spaceId, watching })).watching };
+          }
+          await client.updateFavorite({ type: 'space', spaceId, favorite: favorite === true });
+          return { id: spaceId, favorite: favorite === true };
+        }
         if (name === undefined && slug === undefined && description === undefined) {
-          throw new Error('Provide at least one of name, slug or description.');
+          throw new Error('Provide at least one of name, slug, description, watching or favorite.');
         }
         return client.updateSpace({ spaceId, name, slug, description });
       }),
@@ -1056,7 +1018,7 @@ const createServer = (): McpServer => {
     {
       title: 'Read a Docmost page',
       description:
-        "Returns a window of a page, or of one saved revision of it, as Markdown along with its id, URL, labels, path from the space root and line counts, or just one heading's section, or only the headings with their line numbers.",
+        "Returns a window of a page, or of one saved revision of it, as Markdown along with its id, URL, labels, path from the space root and line counts, or just one heading's section, or only the headings with their line numbers. With diffFrom, returns in place of the body a line-by-line unified diff of the Markdown from that saved revision to the page as it is now, or to the revision in historyId. The diff follows the Markdown rendering, so a change Markdown cannot show, such as colour or a comment highlight, may be absent.",
       inputSchema: {
         pageId: pageReferenceSchema,
         historyId: z
@@ -1064,8 +1026,22 @@ const createServer = (): McpServer => {
           .min(1)
           .optional()
           .describe(
-            "Revision id from list_page_history; reads that saved revision instead of the page's current body.",
+            "Revision id from list_page_history; reads that saved revision instead of the page's current body. With diffFrom, the newer side of the diff.",
           ),
+        diffFrom: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            'Revision id from list_page_history; the older side of a diff, returned in place of the body. Takes historyId, context and limit, not offset, section or outline.',
+          ),
+        context: z
+          .number()
+          .int()
+          .min(0)
+          .max(10)
+          .optional()
+          .describe('With diffFrom, unchanged lines to keep around each change. Defaults to 3.'),
         offset: z
           .number()
           .int()
@@ -1078,7 +1054,9 @@ const createServer = (): McpServer => {
           .min(1)
           .max(2000)
           .optional()
-          .describe(`Number of lines to return; defaults to ${DEFAULT_LINE_LIMIT}.`),
+          .describe(
+            `Number of lines to return; defaults to ${DEFAULT_LINE_LIMIT}. With diffFrom, the most lines of diff to return; defaults to ${DEFAULT_DIFF_LINES}.`,
+          ),
         section: z
           .string()
           .min(1)
@@ -1093,8 +1071,30 @@ const createServer = (): McpServer => {
       },
       annotations: readOnlyAnnotations,
     },
-    ({ pageId, historyId, offset, limit, section, outline }) =>
-      runTextTool(async (client) => {
+    ({ pageId, historyId, diffFrom, context, offset, limit, section, outline }) => {
+      if (diffFrom !== undefined) {
+        return runTool<z.ZodType<unknown, PageDiff>>(
+          async (client) => {
+            if (offset !== undefined || section !== undefined || outline !== undefined) {
+              throw new Error(
+                'diffFrom returns a diff, which takes historyId, context and limit, not offset, section or outline.',
+              );
+            }
+            return client.diffPageVersions({
+              pageId,
+              fromHistoryId: diffFrom,
+              toHistoryId: historyId,
+              context: context ?? 3,
+              maxLines: limit ?? DEFAULT_DIFF_LINES,
+            });
+          },
+          ({ diff, ...header }) => `${toJson(header)}\n\n---\n\n${diff}`,
+        );
+      }
+      return runTextTool(async (client) => {
+        if (context !== undefined) {
+          throw new Error('context sets the lines kept around each change of a diff, so it needs diffFrom.');
+        }
         if (outline && section !== undefined) {
           throw new Error('Pass outline or section, not both.');
         }
@@ -1129,7 +1129,8 @@ const createServer = (): McpServer => {
             ? ''
             : `\n\n[lines ${window.firstLine}–${window.lastLine} of ${window.totalLines}; call get_page with ${sameArguments === '' ? '' : `the same ${sameArguments} and `}offset ${window.nextOffset} for more]`;
         return `${header}\n\n---\n\n${window.body}${continuation}`;
-      }),
+      });
+    },
   );
 
   server.registerTool(
@@ -1158,52 +1159,6 @@ const createServer = (): McpServer => {
           nextCursor,
         };
       }),
-  );
-
-  server.registerTool(
-    'diff_page_versions',
-    {
-      title: 'Diff two Docmost page versions',
-      description:
-        'Compares two saved revisions of a page, or one revision with the current page, as a line-by-line unified diff of their Markdown. Omit toHistoryId to compare fromHistoryId with the page as it is now. The diff follows the Markdown rendering, so a change Markdown cannot show, such as colour or a comment highlight, may be absent.',
-      inputSchema: {
-        pageId: pageReferenceSchema,
-        fromHistoryId: z.string().min(1).describe('Revision id from list_page_history; the older side of the diff.'),
-        toHistoryId: z
-          .string()
-          .min(1)
-          .optional()
-          .describe("Revision id to compare against. Omit it to compare with the page's current body."),
-        context: z
-          .number()
-          .int()
-          .min(0)
-          .max(10)
-          .optional()
-          .describe('Unchanged lines to keep around each change. Defaults to 3.'),
-        maxLines: z
-          .number()
-          .int()
-          .min(1)
-          .max(2000)
-          .optional()
-          .describe('Maximum lines of diff text to return. Defaults to 400.'),
-      },
-      outputSchema: diffPageVersionsOutput,
-      annotations: readOnlyAnnotations,
-    },
-    ({ pageId, fromHistoryId, toHistoryId, context, maxLines }) =>
-      runTool<typeof diffPageVersionsOutput>(
-        (client) =>
-          client.diffPageVersions({
-            pageId,
-            fromHistoryId,
-            toHistoryId,
-            context: context ?? 3,
-            maxLines: maxLines ?? 400,
-          }),
-        ({ diff, ...header }) => `${toJson(header)}\n\n---\n\n${diff}`,
-      ),
   );
 
   server.registerTool(
@@ -1278,7 +1233,7 @@ const createServer = (): McpServer => {
     {
       title: 'Update a Docmost page',
       description:
-        'Writes Markdown to a page, replacing, appending to or prepending to the whole body or, with heading, only the part under that heading, which can also be deleted, and can rename the page, change its icon, with rows add rows to a table while keeping the rest of the page as it is, or in a call of their own add and remove labels. @[Full Name] mentions the one member with that name. A whole-body replace is refused on pages holding content Markdown cannot carry, such as comments or mentions of pages.',
+        'Writes Markdown to a page, replacing, appending to or prepending to the whole body or, with heading, only the part under that heading, which can also be deleted, and can rename the page, change its icon, with rows add rows to a table while keeping the rest of the page as it is, or in a call of their own add and remove labels, watch or unwatch the page, or add it to the favorites of this account or remove it. @[Full Name] mentions the one member with that name. A whole-body replace is refused on pages holding content Markdown cannot carry, such as comments or mentions of pages.',
       inputSchema: {
         pageId: pageReferenceSchema,
         markdown: z
@@ -1336,12 +1291,63 @@ const createServer = (): McpServer => {
           .min(1)
           .optional()
           .describe('Label names to remove; each must already be on the page.'),
+        watching: z
+          .boolean()
+          .optional()
+          .describe(
+            "True to start this account's notifications for the page, false to stop them, in a call with only pageId.",
+          ),
+        favorite: z
+          .boolean()
+          .optional()
+          .describe(
+            "True to add the page to this account's favorites, false to remove it, in a call with only pageId. Repeating it changes nothing. Needs Docmost 0.80 or newer.",
+          ),
       },
       outputSchema: updatedPageOutput,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    ({ pageId, markdown, operation, heading, rows, table, title, icon, expectedUpdatedAt, addLabels, removeLabels }) =>
+    ({
+      pageId,
+      markdown,
+      operation,
+      heading,
+      rows,
+      table,
+      title,
+      icon,
+      expectedUpdatedAt,
+      addLabels,
+      removeLabels,
+      watching,
+      favorite,
+    }) =>
       runTool<typeof updatedPageOutput>(async (client) => {
+        if (watching !== undefined || favorite !== undefined) {
+          const others = [
+            markdown,
+            operation,
+            heading,
+            rows,
+            table,
+            title,
+            icon,
+            expectedUpdatedAt,
+            addLabels,
+            removeLabels,
+          ];
+          if ((watching !== undefined && favorite !== undefined) || others.some((value) => value !== undefined)) {
+            throw new Error(
+              'Set watching or favorite in a separate update_page call with only pageId and that one field. Nothing changed.',
+            );
+          }
+          if (watching !== undefined) {
+            const watch = await client.setWatch({ pageId, watching });
+            return { id: watch.pageId, watching: watch.watching };
+          }
+          const saved = await client.updateFavorite({ type: 'page', pageId, favorite: favorite === true });
+          return { id: saved.pageId, favorite: saved.favorite };
+        }
         if (addLabels !== undefined || removeLabels !== undefined) {
           if (
             [markdown, operation, heading, rows, table, title, icon, expectedUpdatedAt].some(
@@ -1381,7 +1387,9 @@ const createServer = (): McpServer => {
             throw new Error('delete removes one section, so it needs heading. Nothing changed.');
           }
           if (markdown === undefined && title === undefined && icon === undefined) {
-            throw new Error('Provide at least one of markdown, title, icon, addLabels or removeLabels.');
+            throw new Error(
+              'Provide at least one of markdown, title, icon, addLabels, removeLabels, watching or favorite.',
+            );
           }
           const { mentionsFailed, ...updatedPage } = await client.updatePage({
             pageId,

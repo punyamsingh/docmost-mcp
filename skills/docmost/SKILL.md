@@ -14,7 +14,7 @@ Server: Docmost (Community edition). MCP: `@punyamsingh/docmost-mcp`. It signs i
 1. `find_pages` per space (`spaceId`), not workspace-wide only; 2-3 query variants (synonyms, and each language the wiki is written in).
 2. `get_page` each hit (`outline` first on long pages); record title, URL, `updatedAt`.
 3. `list_comments` (`includeResolved` when history matters). Open threads = open questions; cite them.
-4. Claim looks stale: `list_page_history`, then `diff_page_versions` (`fromHistoryId`, optional `toHistoryId`; without it, against the current page) to see what changed. The diff names only the author of the older revision; `list_page_history` says who saved each revision. When `truncated` is true the diff is partial and cannot be continued: raise `maxLines`, or read both revisions with `get_page` `historyId`, before reporting what changed.
+4. Claim looks stale: `list_page_history`, then `get_page` with `diffFrom` set to a revision's `historyId` to see what changed since it (add `historyId` to compare with another revision in place of the current page). The diff names only the author of the older revision; `list_page_history` says who saved each revision. When `truncated` is true the diff is partial and cannot be continued: raise `limit`, or read both revisions with `get_page` `historyId`, before reporting what changed.
 5. Cross-check other sources the user names (an issue tracker, a repository's docs) when relevant. Report each source with its date.
 
 ## Writing
@@ -36,9 +36,9 @@ Server: Docmost (Community edition). MCP: `@punyamsingh/docmost-mcp`. It signs i
 
 ## Staying informed
 - `list_notifications` (`type`: `direct` for mentions, comments and the like; `updates` for page changes) shows what needs attention. After acting on some, `mark_notifications_read` with their `notificationIds`. `all` also marks notifications nobody has read yet (later pages, new arrivals): use it only when the user asks to clear the inbox.
-- `set_watch` on the pages and spaces you own, so their changes reach your notifications. `get_space` and `get_workspace` show `watching`.
+- `update_page` or `update_space` with `watching` true on the pages and spaces you own, so their changes reach your notifications. `get_workspace` shows `watching` for each space; with `spaceId` it returns that one space with its details.
 - `list_favorites` lists this account's favorites, newest first. Pass `type` `page` or `space`; with `type` set, `spaceId` keeps one space. Follow `nextCursor`.
-- `update_favorite` sets `favorite` true to add, or false to remove, one page (`pageId`) or one space (`spaceId`). Repeating it changes nothing.
+- `update_page` or `update_space` with `favorite` true adds that page or space to the favorites, false removes it. Repeating it changes nothing. `watching` and `favorite` each go in a call of their own.
 
 ## Documentation standards
 Goal: every page is findable, current and owned. Search before creating; update an existing page rather than add a duplicate.
@@ -99,7 +99,7 @@ Visual rules:
 - Overall verdict as one page-level comment.
 - The author answers in the thread, fixes the text, then resolves (`update_comment` `resolved`). Only the reviewer reopens.
 - A page is not final while it has open threads; `list_comments` shows them.
-- To show what changed since the last review: `diff_page_versions` from the revision that was reviewed. A `truncated` diff is not the whole change; do not give a verdict from it alone.
+- To show what changed since the last review: `get_page` with `diffFrom` set to the revision that was reviewed. A `truncated` diff is not the whole change; do not give a verdict from it alone.
 
 ### Maintenance
 - Update "last reviewed" whenever you confirm a page is still right.

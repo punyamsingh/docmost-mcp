@@ -126,26 +126,22 @@ test('adds and removes page and space favorites, including a page given by slug 
     makePage({ id: PAGE_UUID }),
   ]);
 
-  const bySlug = resultOf(await server.call('update_favorite', { type: 'page', pageId: 'Sp1', favorite: true }));
-  assert.deepEqual(bySlug, { type: 'page', pageId: 'p1', favorite: true });
-  const byUrl = resultOf(
-    await server.call('update_favorite', { type: 'page', pageId: `${docmost.url}/p/page-Sp1`, favorite: true }),
-  );
-  assert.deepEqual(byUrl, { type: 'page', pageId: 'p1', favorite: true });
+  const bySlug = resultOf(await server.call('update_page', { pageId: 'Sp1', favorite: true }));
+  assert.deepEqual(bySlug, { id: 'p1', favorite: true });
+  const byUrl = resultOf(await server.call('update_page', { pageId: `${docmost.url}/p/page-Sp1`, favorite: true }));
+  assert.deepEqual(byUrl, { id: 'p1', favorite: true });
   const listed = resultOf(await server.call('list_favorites', { type: 'page' }));
   assert.deepEqual(
     listed.favorites.map((item: { id: string }) => item.id),
     ['p1'],
   );
 
-  const byUuid = resultOf(await server.call('update_favorite', { type: 'page', pageId: PAGE_UUID, favorite: true }));
-  assert.deepEqual(byUuid, { type: 'page', pageId: PAGE_UUID, favorite: true });
-  const space = resultOf(await server.call('update_favorite', { type: 'space', spaceId: SPACE_ID, favorite: true }));
-  assert.deepEqual(space, { type: 'space', spaceId: SPACE_ID, favorite: true });
-  const spaceAgain = resultOf(
-    await server.call('update_favorite', { type: 'space', spaceId: SPACE_ID, favorite: true }),
-  );
-  assert.deepEqual(spaceAgain, { type: 'space', spaceId: SPACE_ID, favorite: true });
+  const byUuid = resultOf(await server.call('update_page', { pageId: PAGE_UUID, favorite: true }));
+  assert.deepEqual(byUuid, { id: PAGE_UUID, favorite: true });
+  const space = resultOf(await server.call('update_space', { spaceId: SPACE_ID, favorite: true }));
+  assert.deepEqual(space, { id: SPACE_ID, favorite: true });
+  const spaceAgain = resultOf(await server.call('update_space', { spaceId: SPACE_ID, favorite: true }));
+  assert.deepEqual(spaceAgain, { id: SPACE_ID, favorite: true });
 
   const both = resultOf(await server.call('list_favorites'));
   assert.deepEqual(
@@ -157,13 +153,11 @@ test('adds and removes page and space favorites, including a page given by slug 
     ].sort(),
   );
 
-  const removed = resultOf(await server.call('update_favorite', { type: 'page', pageId: 'p1', favorite: false }));
-  assert.deepEqual(removed, { type: 'page', pageId: 'p1', favorite: false });
-  const removedAgain = resultOf(await server.call('update_favorite', { type: 'page', pageId: 'p1', favorite: false }));
-  assert.deepEqual(removedAgain, { type: 'page', pageId: 'p1', favorite: false });
-  const removedSpace = resultOf(
-    await server.call('update_favorite', { type: 'space', spaceId: SPACE_ID, favorite: false }),
-  );
+  const removed = resultOf(await server.call('update_page', { pageId: 'p1', favorite: false }));
+  assert.deepEqual(removed, { id: 'p1', favorite: false });
+  const removedAgain = resultOf(await server.call('update_page', { pageId: 'p1', favorite: false }));
+  assert.deepEqual(removedAgain, { id: 'p1', favorite: false });
+  const removedSpace = resultOf(await server.call('update_space', { spaceId: SPACE_ID, favorite: false }));
   assert.equal(removedSpace.favorite, false);
 
   const left = resultOf(await server.call('list_favorites'));
@@ -193,30 +187,28 @@ test('adds and removes page and space favorites, including a page given by slug 
   );
 });
 
-test('refuses a favorite whose type does not match the id', async (t) => {
+test('watching and favorite each take a call of their own', async (t) => {
   const { docmost, server } = await startHarness(t, [makePage({ id: 'p1' })]);
-  const cases: [Record<string, unknown>, string][] = [
-    [{ type: 'page', spaceId: SPACE_ID, favorite: true }, 'A page favorite takes pageId and not spaceId.'],
-    [
-      { type: 'page', pageId: 'p1', spaceId: SPACE_ID, favorite: true },
-      'A page favorite takes pageId and not spaceId.',
-    ],
-    [{ type: 'page', favorite: false }, 'A page favorite takes pageId and not spaceId.'],
-    [{ type: 'space', pageId: 'p1', favorite: true }, 'A space favorite takes spaceId and not pageId.'],
-    [
-      { type: 'space', pageId: 'p1', spaceId: SPACE_ID, favorite: false },
-      'A space favorite takes spaceId and not pageId.',
-    ],
-    [{ type: 'space', favorite: true }, 'A space favorite takes spaceId and not pageId.'],
+  const page =
+    'Set watching or favorite in a separate update_page call with only pageId and that one field. Nothing changed.';
+  const space =
+    'Set watching or favorite in an update_space call with only spaceId and that one field. Nothing changed.';
+  const cases: [string, Record<string, unknown>, string][] = [
+    ['update_page', { pageId: 'p1', favorite: true, watching: true }, page],
+    ['update_page', { pageId: 'p1', favorite: true, title: 'Renamed' }, page],
+    ['update_page', { pageId: 'p1', watching: false, addLabels: ['draft'] }, page],
+    ['update_page', { pageId: 'p1', favorite: false, markdown: 'Body', operation: 'append' }, page],
+    ['update_space', { spaceId: SPACE_ID, favorite: true, watching: false }, space],
+    ['update_space', { spaceId: SPACE_ID, watching: true, name: 'Renamed' }, space],
   ];
-  for (const [args, message] of cases) {
-    const result = await server.call('update_favorite', args);
+  for (const [tool, args, message] of cases) {
+    const result = await server.call(tool, args);
     assert.equal(result.isError, true, JSON.stringify(args));
     assert.equal(result.text, message);
   }
-  assert.equal(
-    docmost.requests.some((entry) => entry.endpoint.startsWith('/favorites')),
-    false,
+  assert.deepEqual(
+    docmost.requests.filter((entry) => /favorites|watch|update|labels/.test(entry.endpoint)),
+    [],
   );
 });
 
@@ -226,24 +218,22 @@ test('reports no access as 403 and a missing page or space as 404', async (t) =>
     makePage({ id: 'secret', spaceId: 'hidden-space' }),
   ]);
 
-  const forbidden = await server.call('update_favorite', { type: 'page', pageId: 'secret', favorite: true });
+  const forbidden = await server.call('update_page', { pageId: 'secret', favorite: true });
   assert.equal(forbidden.isError, true);
   assert.equal(forbidden.text, 'Docmost /favorites/add failed (403): Forbidden');
 
-  const missingPage = await server.call('update_favorite', {
-    type: 'page',
+  const missingPage = await server.call('update_page', {
     pageId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
     favorite: true,
   });
   assert.equal(missingPage.isError, true);
   assert.equal(missingPage.text, 'Docmost /favorites/add failed (404): Page not found');
 
-  const missingSlug = await server.call('update_favorite', { type: 'page', pageId: 'no-such-page', favorite: false });
+  const missingSlug = await server.call('update_page', { pageId: 'no-such-page', favorite: false });
   assert.equal(missingSlug.isError, true);
   assert.equal(missingSlug.text, 'Docmost /pages/info failed (404): Page not found');
 
-  const missingSpace = await server.call('update_favorite', {
-    type: 'space',
+  const missingSpace = await server.call('update_space', {
     spaceId: 'missing-space',
     favorite: false,
   });
@@ -251,7 +241,7 @@ test('reports no access as 403 and a missing page or space as 404', async (t) =>
   assert.equal(missingSpace.text, 'Docmost /favorites/remove failed (404): Space not found');
 
   docmost.failEndpoint('/favorites/add', 403, 'Forbidden');
-  const denied = await server.call('update_favorite', { type: 'space', spaceId: SPACE_ID, favorite: true });
+  const denied = await server.call('update_space', { spaceId: SPACE_ID, favorite: true });
   assert.equal(denied.isError, true);
   assert.equal(denied.text, 'Docmost /favorites/add failed (403): Forbidden');
 
@@ -259,7 +249,7 @@ test('reports no access as 403 and a missing page or space as 404', async (t) =>
   assert.deepEqual(listed.favorites, []);
 });
 
-test('read-only mode keeps list_favorites and hides update_favorite', async (t) => {
+test('read-only mode keeps list_favorites and hides the tools that change a favorite', async (t) => {
   const { docmost, server } = await startHarness(t, [makePage({ id: 'p1' })], {
     favorites: [favorite('fav-1', { type: 'page', pageId: 'p1' })],
     env: { DOCMOST_READ_ONLY: 'true' },
@@ -267,7 +257,8 @@ test('read-only mode keeps list_favorites and hides update_favorite', async (t) 
   const { tools } = await server.client.listTools();
   const names = tools.map((tool) => tool.name);
   assert.equal(names.includes('list_favorites'), true);
-  assert.equal(names.includes('update_favorite'), false);
+  assert.equal(names.includes('update_page'), false);
+  assert.equal(names.includes('update_space'), false);
   assert.equal(tools.find((tool) => tool.name === 'list_favorites')?.annotations?.readOnlyHint, true);
 
   const listed = resultOf(await server.call('list_favorites'));
@@ -275,9 +266,9 @@ test('read-only mode keeps list_favorites and hides update_favorite', async (t) 
     listed.favorites.map((item: { id: string }) => item.id),
     ['p1'],
   );
-  const hidden = await server.call('update_favorite', { type: 'page', pageId: 'p1', favorite: false });
+  const hidden = await server.call('update_page', { pageId: 'p1', favorite: false });
   assert.equal(hidden.isError, true);
-  assert.match(hidden.text, /update_favorite not found/);
+  assert.match(hidden.text, /update_page not found/);
   assert.equal(
     docmost.requests.some((entry) => entry.endpoint.startsWith('/favorites/')),
     false,

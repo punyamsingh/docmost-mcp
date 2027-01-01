@@ -98,17 +98,17 @@ test('watches and unwatches a page or a space, and reports that on the workspace
 
   const workspace = resultOf(await server.call('get_workspace'));
   assert.equal(workspace.spaces[0].watching, true);
-  const space = resultOf(await server.call('get_space', { spaceId: SPACE_ID }));
+  const { space } = resultOf(await server.call('get_workspace', { spaceId: SPACE_ID }));
   assert.equal(space.watching, true);
 
-  const unwatched = resultOf(await server.call('set_watch', { spaceId: SPACE_ID, watching: false }));
-  assert.deepEqual(unwatched, { spaceId: SPACE_ID, watching: false });
-  assert.equal(resultOf(await server.call('get_space', { spaceId: SPACE_ID })).watching, false);
+  const unwatched = resultOf(await server.call('update_space', { spaceId: SPACE_ID, watching: false }));
+  assert.deepEqual(unwatched, { id: SPACE_ID, watching: false });
+  assert.equal(resultOf(await server.call('get_workspace', { spaceId: SPACE_ID })).space.watching, false);
 
-  const watched = resultOf(await server.call('set_watch', { pageId: `${docmost.url}/p/page-Sp1`, watching: true }));
-  assert.deepEqual(watched, { pageId: 'p1', watching: true });
-  const stopped = resultOf(await server.call('set_watch', { pageId: 'p1', watching: false }));
-  assert.deepEqual(stopped, { pageId: 'p1', watching: false });
+  const watched = resultOf(await server.call('update_page', { pageId: `${docmost.url}/p/page-Sp1`, watching: true }));
+  assert.deepEqual(watched, { id: 'p1', watching: true });
+  const stopped = resultOf(await server.call('update_page', { pageId: 'p1', watching: false }));
+  assert.deepEqual(stopped, { id: 'p1', watching: false });
   assert.deepEqual(
     docmost.requests
       .filter((entry) => entry.endpoint.endsWith('/watch') || entry.endpoint.endsWith('/unwatch'))
@@ -120,9 +120,12 @@ test('watches and unwatches a page or a space, and reports that on the workspace
     ],
   );
 
-  const both = await server.call('set_watch', { pageId: 'p1', spaceId: SPACE_ID, watching: true });
-  assert.equal(both.text, 'Pass pageId or spaceId, and not both.');
-  const missing = await server.call('set_watch', { pageId: 'missing', watching: true });
+  const both = await server.call('update_page', { pageId: 'p1', watching: true, favorite: true });
+  assert.equal(
+    both.text,
+    'Set watching or favorite in a separate update_page call with only pageId and that one field. Nothing changed.',
+  );
+  const missing = await server.call('update_page', { pageId: 'missing', watching: true });
   assert.match(missing.text, /Page not found/);
 });
 
@@ -132,7 +135,7 @@ test('an older Docmost without watch endpoints still returns the workspace and t
 
   const workspace = resultOf(await server.call('get_workspace'));
   assert.equal(workspace.spaces[0].watching, undefined);
-  const space = resultOf(await server.call('get_space', { spaceId: SPACE_ID }));
+  const { space } = resultOf(await server.call('get_workspace', { spaceId: SPACE_ID }));
   assert.equal(space.watching, undefined);
 });
 
@@ -140,7 +143,7 @@ test('a space the account cannot inspect for watches still returns the space', a
   const { docmost, server } = await startHarness(t, []);
   docmost.failEndpoint('/spaces/watch-status', 403, 'Forbidden');
 
-  const space = resultOf(await server.call('get_space', { spaceId: SPACE_ID }));
+  const { space } = resultOf(await server.call('get_workspace', { spaceId: SPACE_ID }));
   assert.equal(space.watching, undefined);
   assert.equal(space.name, 'General');
 });
