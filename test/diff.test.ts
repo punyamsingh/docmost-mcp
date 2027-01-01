@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { MAX_MYERS_LINES, unifiedDiff } from '../src/diff.ts';
+import { MAX_EDIT_DEPTH, MAX_MYERS_LINES, unifiedDiff } from '../src/diff.ts';
 
 test('a rewrite past the Myers bound is a remove-then-add diff, with shared head and tail kept as context', () => {
   const size = MAX_MYERS_LINES;
@@ -84,6 +84,29 @@ test('a diff applies by its hunk headers at every context size', () => {
       assert.equal(applyByHeaders(before, diff), after, `context ${context}: ${JSON.stringify([before, after])}`);
     }
   }
+});
+
+test('past the edit limit the lines aligned so far are kept and the rest is removed then added', () => {
+  const kept = Array.from({ length: 1000 }, (_, index) => `keep ${index}`);
+  const rewritten = (label: string) => Array.from({ length: 3000 }, (_, index) => `${label} ${index}`);
+  const before = [...kept.map((line, index) => (index % 10 === 0 ? `old ${index}` : line)), ...rewritten('gone')];
+  const after = [...kept.map((line, index) => (index % 10 === 0 ? `new ${index}` : line)), ...rewritten('fresh')];
+
+  const result = unifiedDiff(before.join('\n'), after.join('\n'), { context: 0, maxLines: 20_000 });
+
+  assert.ok(result.added + result.removed > MAX_EDIT_DEPTH);
+  assert.deepEqual([result.added, result.removed], [3100, 3100]);
+  assert.ok(result.diff.startsWith('--- from\n+++ to\n@@ -1,1 +1,1 @@\n-old 0\n+new 0\n@@ -11,1 +11,1 @@\n-old 10\n'));
+  assert.ok(
+    result.diff.endsWith(
+      '\n-gone 2999\n+fresh 0\n' +
+        rewritten('fresh')
+          .slice(1)
+          .map((line) => `+${line}`)
+          .join('\n'),
+    ),
+  );
+  assert.equal(applyByHeaders(before.join('\n'), result.diff), after.join('\n'));
 });
 
 test('maxLines counts the two file header lines', () => {

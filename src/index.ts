@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { loadConfig, loadHttpConfig, loadReadOnly, packageVersion } from './config.js';
 import {
   createDocmostClient,
+  headingLine,
   MAX_LIST_ITEMS,
   normalizeHeading,
   normalizePageReference,
@@ -117,7 +118,6 @@ const sliceLines = (markdown: string, offset: number, limit: number, endLine?: n
 type Heading = { line: number; level: number; heading: string };
 
 const FENCE_PATTERN = /^ {0,3}(`{3,}|~{3,})/;
-const HEADING_PATTERN = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/;
 
 const outlineOf = (markdown: string): Heading[] => {
   const headings: Heading[] = [];
@@ -134,9 +134,9 @@ const outlineOf = (markdown: string): Heading[] => {
       openFence = fence;
       return;
     }
-    const match = HEADING_PATTERN.exec(text);
-    if (match?.[1] !== undefined) {
-      headings.push({ line: index + 1, level: match[1].length, heading: (match[2] ?? '').trim() });
+    const heading = headingLine(text);
+    if (heading !== undefined) {
+      headings.push({ line: index + 1, level: heading.level, heading: heading.text.trim() });
     }
   });
   return headings;

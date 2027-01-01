@@ -727,7 +727,15 @@ export const editInPlace = (
   return { content: editedDocument, replacements: plan.replacements };
 };
 
-const MENTION_PATTERN = /@\[([^\]\n]+)\]/g;
+// @[Full Name]. The second alternative takes an "@[" that nothing closes, up to the end of its line and with no name
+// captured. Without it the search for "]" starts again from every "@[" on the line, which takes seconds on a long one.
+const MENTION_PATTERN = /@\[([^\]\n]+)\]|@\[[^\]\n]*(?=\n|$)/g;
+
+// Every @[Full Name] written in `text`: where it starts, its source and the name.
+const mentionsWritten = (text: string): { index: number; raw: string; name: string }[] =>
+  [...text.matchAll(MENTION_PATTERN)].flatMap((match) =>
+    match[1] === undefined ? [] : [{ index: match.index, raw: match[0], name: match[1] }],
+  );
 const MENTION_SEARCH_LIMIT = 100;
 const MENTION_SENTINEL_START = '\uE000';
 const MENTION_SENTINEL_END = '\uE001';
@@ -1148,13 +1156,64 @@ const unsupportedMarkdown = (construct: string) =>
     `Refused: a section edit can't write ${construct}; use replace_page_text, or update_page without heading, for that content. Nothing changed.`,
   );
 
-const FENCE_LINE = /^ {0,3}(`{3,}|~{3,})[ \t]*([^`\s]*)[^`]*$/;
-const HEADING_LINE = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/;
+// The line patterns below are written so that a line which does not match is given up on in one pass. Page text is
+// not trusted, and a pattern that retries from every position takes seconds on one long crafted line.
+const FENCE_OPENING = /^ {0,3}(`{3,}|~{3,})[ \t]*([^`\s]*)/;
+const HEADING_OPENING = /^ {0,3}(#{1,6})(?=[ \t]|$)[ \t]*/;
+const LINE_TERMINATOR = /[\n\r\u2028\u2029]/;
 const RULE_LINE = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
 const QUOTE_LINE = /^ {0,3}> ?(.*)$/;
-const LIST_LINE = /^( *)([-*+]|\d{1,9}[.)])(?:[ \t]+(.*))?$/;
+const LIST_MARKER = /^( *)([-*+]|\d{1,9}[.)])(?=[ \t]|$)[ \t]*/;
 const TASK_TEXT = /^\[([ xX])\](?:[ \t]+(.*))?$/;
-const TABLE_DIVIDER = /^ *\|? *:?-+:? *(\| *:?-+:? *)*\|? *$/;
+const TABLE_DIVIDER = /^ *(?:\| *)?:?-+:? *(?:\| *:?-+:? *)*(?:\| *)?$/;
+
+const isBlank = (character: string | undefined): boolean => character === ' ' || character === '\t';
+
+// The fence a line opens and the language named after it. A line with a backtick after the fence is not one.
+const fenceLine = (line: string): { marker: string; language: string } | undefined => {
+  const opening = FENCE_OPENING.exec(line);
+  return opening?.[1] === undefined || line.includes('`', opening[0].length)
+    ? undefined
+    : { marker: opening[1], language: opening[2] ?? '' };
+};
+
+/** An ATX heading line: its level and its text, without the closing run of `#`. */
+export const headingLine = (line: string): { level: number; text: string } | undefined => {
+  const opening = HEADING_OPENING.exec(line);
+  if (opening?.[1] === undefined) {
+    return undefined;
+  }
+  const start = opening[0].length;
+  let end = line.length;
+  while (end > start && isBlank(line[end - 1])) {
+    end -= 1;
+  }
+  let closing = end;
+  while (closing > start && line[closing - 1] === '#') {
+    closing -= 1;
+  }
+  let textEnd = closing;
+  while (textEnd > start && isBlank(line[textEnd - 1])) {
+    textEnd -= 1;
+  }
+  // The closing run counts only when it has space before it; otherwise the `#` are part of the text.
+  const text = line.slice(start, closing < end && textEnd < closing ? textEnd : end);
+  return LINE_TERMINATOR.test(text) ? undefined : { level: opening[1].length, text };
+};
+
+// A list item's first line: its indentation, its marker and the text after the marker.
+const listLine = (line: string): { indent: string; marker: string; text: string | undefined } | undefined => {
+  const opening = LIST_MARKER.exec(line);
+  if (opening?.[1] === undefined || opening[2] === undefined) {
+    return undefined;
+  }
+  const markerEnd = opening[1].length + opening[2].length;
+  if (markerEnd === line.length) {
+    return { indent: opening[1], marker: opening[2], text: undefined };
+  }
+  const text = line.slice(opening[0].length);
+  return LINE_TERMINATOR.test(text) ? undefined : { indent: opening[1], marker: opening[2], text };
+};
 
 const leadingSpaces = (line: string): number => line.length - line.trimStart().length;
 
@@ -1196,21 +1255,63 @@ const closingDelimiter = (text: string, delimiter: string, from: number): number
   return -1;
 };
 
-const closingBracket = (text: string, from: number): number => {
-  let depth = 0;
-  for (let index = from; index < text.length; index += 1) {
-    if (text[index] === '\\') {
+// Where the `]` that closes each `[` of `text` is; a `[` that nothing closes is left out. All of them are paired in
+// one pass, because looking for the closer from each `[` in turn takes seconds on a long run of them.
+const closingBrackets = (text: string): Map<number, number> => {
+  const closers = new Map<number, number>();
+  const open: number[] = [];
+  for (let index = 0; index < text.length; index += 1) {
+    const character = text[index];
+    if (character === '\\') {
       index += 1;
-    } else if (text[index] === '[') {
-      depth += 1;
-    } else if (text[index] === ']') {
-      if (depth === 0) {
-        return index;
+    } else if (character === '[') {
+      open.push(index);
+    } else if (character === ']') {
+      const opener = open.pop();
+      if (opener !== undefined) {
+        closers.set(opener, index);
       }
-      depth -= 1;
     }
   }
-  return -1;
+  return closers;
+};
+
+// The brackets of the text parseInline was first given, and where in it the part being parsed starts.
+type BracketScan = { closers: Map<number, number>; offset: number };
+
+// What parseInline hands to the call for a link label or an emphasised span inside its text: how deep that call is,
+// the brackets already paired, and the delimiters already found to have no closer from there on.
+type InlineScan = { depth: number; brackets: BracketScan | undefined; unclosed: ReadonlySet<string> };
+
+// How deep links and emphasis may sit inside one another. Every level reads its text again, so thousands of nested
+// links take seconds and then overflow the stack. Past this depth their markers are text.
+const MAX_INLINE_NESTING = 100;
+
+const SAFE_LINK_SCHEMES = new Set(['http', 'https', 'mailto', 'tel']);
+
+// The scheme a browser reads from `href`, in lower case, or undefined for a path or an anchor. A browser drops
+// control characters and spaces before it reads the scheme, so they are passed over here.
+const linkScheme = (href: string): string | undefined => {
+  let scheme = '';
+  for (const character of href) {
+    if (character === ':' && scheme !== '') {
+      return scheme.toLowerCase();
+    }
+    if (character > ' ') {
+      if (!(scheme === '' ? /[a-z]/i : /[a-z0-9+.-]/i).test(character)) {
+        return undefined;
+      }
+      scheme += character;
+    }
+  }
+  return undefined;
+};
+
+// A link may go to a web address, a mail address, a phone number, or a path or anchor with no scheme. Any other
+// scheme, such as javascript: or data:, can run script or open a local file on a click.
+const isSafeLinkTarget = (href: string): boolean => {
+  const scheme = linkScheme(href);
+  return scheme === undefined || SAFE_LINK_SCHEMES.has(scheme);
 };
 
 const EMPHASIS: [string, string][] = [
@@ -1234,21 +1335,95 @@ const leadingDate = (text: string): { date: string; length: number } | undefined
   return match?.[1] !== undefined && isCalendarDate(match[1]) ? { date: match[1], length: match[0].length } : undefined;
 };
 
-// The backtick run at `index` and where the run that closes its code span starts, or -1 when the backticks are plain
-// text. A span closes at the next run of the same length, so it can hold shorter runs and line breaks.
-const codeSpanAt = (text: string, index: number): { run: string; close: number } => {
-  const run = /^`+/.exec(text.slice(index))?.[0] ?? '`';
-  const close = text.indexOf(run, index + run.length);
-  return { run, close: close !== -1 && text[close + run.length] !== '`' ? close : -1 };
+// A run of backticks, and the next run after it that is longer.
+type BacktickRun = { start: number; length: number; nextLonger?: BacktickRun };
+
+const backtickRuns = (text: string): BacktickRun[] => {
+  const runs = [...text.matchAll(/`+/g)].map((match): BacktickRun => ({ start: match.index, length: match[0].length }));
+  const longer: BacktickRun[] = [];
+  for (const run of [...runs].reverse()) {
+    while ((longer.at(-1)?.length ?? Infinity) <= run.length) {
+      longer.pop();
+    }
+    run.nextLonger = longer.at(-1);
+    longer.push(run);
+  }
+  return runs;
 };
 
-const parseInline = (text: string, marks: EditorMark[] = [], mentions?: MentionContext): EditorNode[] => {
+type CodeSpanAt = (index: number) => { run: string; close: number };
+
+// Finds the code spans of one text, for a reader that asks about its backticks from left to right. The answer for
+// the backtick at `index` is the run of backticks from there on, and where the run that closes its code span starts,
+// or -1 when the backticks are plain text. A span closes at the next run that is at least as long, and only when that
+// run is exactly as long, so a span can hold shorter runs and line breaks. The runs are listed once, and a run too
+// short to close the span is stepped over to the next longer one: searching the text again from every run takes
+// seconds on a text made of them.
+const codeSpanFinder = (text: string): CodeSpanAt => {
+  let runs: BacktickRun[] | undefined;
+  let current = 0;
+  return (index) => {
+    runs ??= backtickRuns(text);
+    let opening = runs[current];
+    while (opening !== undefined && opening.start + opening.length <= index) {
+      current += 1;
+      opening = runs[current];
+    }
+    if (opening === undefined || opening.start > index) {
+      return { run: '`', close: -1 };
+    }
+    const length = opening.start + opening.length - index;
+    let closing = runs[current + 1];
+    while (closing !== undefined && closing.length < length) {
+      closing = closing.nextLonger;
+    }
+    return { run: '`'.repeat(length), close: closing?.length === length ? closing.start : -1 };
+  };
+};
+
+const parseInline = (
+  text: string,
+  marks: EditorMark[] = [],
+  mentions?: MentionContext,
+  outer?: InlineScan,
+): EditorNode[] => {
   const nodes: EditorNode[] = [];
+  // Text waiting to become a node: `held` is what stood before the last soft line break, each piece without its
+  // trailing space, and `buffer` is what came after. A paragraph of many lines is then not copied once per line.
+  let held: string[] = [];
   let buffer = '';
   const flush = () => {
-    pushText(nodes, buffer, marks);
+    pushText(nodes, `${held.join('')}${buffer}`, marks);
+    held = [];
     buffer = '';
   };
+  const depth = outer?.depth ?? 0;
+  const nests = depth < MAX_INLINE_NESTING;
+  // A search that found no closer is not repeated: nothing further on in the text can close that delimiter either,
+  // and nothing in a span inside the text can.
+  const unclosed = new Set(outer?.unclosed);
+  const codeSpanAt = codeSpanFinder(text);
+  let brackets = outer?.brackets;
+  const closingBracket = (opener: number): number => {
+    brackets ??= { closers: closingBrackets(text), offset: 0 };
+    const close = (brackets.closers.get(brackets.offset + opener) ?? -1) - brackets.offset;
+    return close >= 0 && close < text.length ? close : -1;
+  };
+  // The first "]" at or after `from`, or the end of the text. It is asked for from left to right, so it is searched
+  // for once and kept until the reader has passed it.
+  let nextCloser = -1;
+  const firstCloserFrom = (from: number): number => {
+    if (nextCloser < from) {
+      const found = text.indexOf(']', from);
+      nextCloser = found === -1 ? text.length : found;
+    }
+    return nextCloser;
+  };
+  const inside = (start: number): InlineScan => ({
+    depth: depth + 1,
+    brackets: brackets === undefined ? undefined : { closers: brackets.closers, offset: brackets.offset + start },
+    unclosed,
+  });
   let index = 0;
   while (index < text.length) {
     const character = text[index] ?? '';
@@ -1265,18 +1440,22 @@ const parseInline = (text: string, marks: EditorMark[] = [], mentions?: MentionC
       continue;
     }
     if (character === '\n') {
-      if (/ {2,}$/.test(buffer)) {
-        buffer = buffer.trimEnd();
+      const line = buffer.trimEnd();
+      if (buffer.endsWith('  ')) {
+        buffer = line;
         flush();
         nodes.push({ type: 'hardBreak' });
       } else {
-        buffer = `${buffer.trimEnd()} `;
+        if (line !== '') {
+          held.push(line);
+        }
+        buffer = ' ';
       }
       index += 1;
       continue;
     }
     if (character === '`') {
-      const { run, close } = codeSpanAt(text, index);
+      const { run, close } = codeSpanAt(index);
       if (close !== -1) {
         flush();
         const code = text.slice(index + run.length, close).replaceAll('\n', ' ');
@@ -1289,9 +1468,14 @@ const parseInline = (text: string, marks: EditorMark[] = [], mentions?: MentionC
       continue;
     }
     if (character === '@' && next === '[' && mentions !== undefined) {
-      const labelEnd = closingBracket(text, index + 2);
-      const member = labelEnd === -1 ? undefined : mentions.members.get(normalizeName(text.slice(index + 2, labelEnd)));
-      if (member !== undefined && labelEnd !== -1) {
+      const labelEnd = closingBracket(index + 1);
+      // A name is read as what stands between "@[" and the first "]", so a label with a "]" inside is no member's
+      // name and is not looked up. Looking each one up reads a run of nested "@[" again from every one of them.
+      const member =
+        labelEnd !== -1 && firstCloserFrom(index + 2) === labelEnd
+          ? mentions.members.get(normalizeName(text.slice(index + 2, labelEnd)))
+          : undefined;
+      if (member !== undefined) {
         flush();
         nodes.push(mentionNode(member, mentions.creatorId));
         index = labelEnd + 1;
@@ -1301,19 +1485,27 @@ const parseInline = (text: string, marks: EditorMark[] = [], mentions?: MentionC
     if (character === '!' && next === '[') {
       throw unsupportedMarkdown('images');
     }
-    if (character === '[') {
-      const labelEnd = closingBracket(text, index + 1);
+    if (nests && character === '[') {
+      const labelEnd = closingBracket(index);
       const target = labelEnd === -1 ? null : /^\(([^()\s]+)\)/.exec(text.slice(labelEnd + 1));
       if (target?.[1] !== undefined) {
+        const end = labelEnd + 1 + target[0].length;
+        if (!isSafeLinkTarget(target[1])) {
+          // Kept as the text that was written, label included, so the page shows what was asked for and no link.
+          buffer += text.slice(index, end);
+          index = end;
+          continue;
+        }
         flush();
         nodes.push(
           ...parseInline(
             text.slice(index + 1, labelEnd),
             [...marks, { type: 'link', attrs: { href: target[1] } }],
             mentions,
+            inside(index + 1),
           ),
         );
-        index = labelEnd + 1 + target[0].length;
+        index = end;
         continue;
       }
     }
@@ -1339,17 +1531,17 @@ const parseInline = (text: string, marks: EditorMark[] = [], mentions?: MentionC
         !/\s/.test(text[index + delimiter.length] ?? ' ') &&
         (delimiter[0] !== '_' || !isWordCharacterAt(text, index - 1)),
     );
-    if (emphasis !== undefined) {
+    if (nests && emphasis !== undefined) {
       const [delimiter, markType] = emphasis;
-      const close = closingDelimiter(text, delimiter, index + delimiter.length);
+      const start = index + delimiter.length;
+      const close = unclosed.has(delimiter) ? -1 : closingDelimiter(text, delimiter, start);
       if (close !== -1) {
         flush();
-        nodes.push(
-          ...parseInline(text.slice(index + delimiter.length, close), [...marks, { type: markType }], mentions),
-        );
+        nodes.push(...parseInline(text.slice(start, close), [...marks, { type: markType }], mentions, inside(start)));
         index = close + delimiter.length;
         continue;
       }
+      unclosed.add(delimiter);
     }
     buffer += character;
     index += 1;
@@ -1377,11 +1569,11 @@ const textBlock = (
 };
 
 const startsBlock = (line: string): boolean =>
-  FENCE_LINE.test(line) ||
-  HEADING_LINE.test(line) ||
+  fenceLine(line) !== undefined ||
+  headingLine(line) !== undefined ||
   RULE_LINE.test(line) ||
   QUOTE_LINE.test(line) ||
-  LIST_LINE.test(line);
+  listLine(line) !== undefined;
 
 const startsTable = (line: string, nextLine: string | undefined): boolean =>
   line.includes('|') && nextLine !== undefined && nextLine.includes('-') && TABLE_DIVIDER.test(nextLine);
@@ -1406,25 +1598,32 @@ const refuseUnsupportedLine = (line: string, nextLine: string | undefined) => {
   }
 };
 
+// How deep quotes and lists may sit inside one another. Every level reads its lines again, so a line of thousands of
+// markers takes seconds and then overflows the stack. Past this depth a quote or list marker is text of a paragraph.
+const MAX_BLOCK_NESTING = 100;
+
 type ListItemLines = { start: number; cuts: number[]; checked: boolean };
 
 // Reads the list that starts at `start` without parsing its content: where each item starts, and how much of each of
 // its lines is indentation, marker or task box (`cuts`) rather than content.
 const readList = (lines: string[], start: number) => {
-  const first = LIST_LINE.exec(lines[start] ?? '');
-  const indent = first?.[1]?.length ?? 0;
-  const ordered = /\d/.test(first?.[2] ?? '');
-  const isTaskList = !ordered && TASK_TEXT.test(first?.[3] ?? '');
+  const first = listLine(lines[start] ?? '');
+  const indent = first?.indent.length ?? 0;
+  const ordered = /\d/.test(first?.marker ?? '');
+  const isTaskList = !ordered && TASK_TEXT.test(first?.text ?? '');
   const items: ListItemLines[] = [];
+  // The first line with text after the blank line being read. It is looked for once for a run of blank lines: looking
+  // again from each of them takes seconds on a long run.
+  let nextFilled = start;
   let index = start;
   while (index < lines.length) {
-    const match = LIST_LINE.exec(lines[index] ?? '');
-    if (match === null || (match[1]?.length ?? 0) !== indent || /\d/.test(match[2] ?? '') !== ordered) {
+    const match = listLine(lines[index] ?? '');
+    if (match === undefined || match.indent.length !== indent || /\d/.test(match.marker) !== ordered) {
       break;
     }
-    const contentIndent = indent + (match[2]?.length ?? 1) + 1;
-    const task = isTaskList ? TASK_TEXT.exec(match[3] ?? '') : null;
-    const firstText = task === null ? (match[3] ?? '') : (task[2] ?? '');
+    const contentIndent = indent + match.marker.length + 1;
+    const task = isTaskList ? TASK_TEXT.exec(match.text ?? '') : null;
+    const firstText = task === null ? (match.text ?? '') : (task[2] ?? '');
     const item: ListItemLines = {
       start: index,
       cuts: [(lines[index] ?? '').length - firstText.length],
@@ -1434,8 +1633,14 @@ const readList = (lines: string[], start: number) => {
     while (index < lines.length) {
       const line = lines[index] ?? '';
       if (line.trim() === '') {
-        const nextFilled = lines.slice(index).find((candidate) => candidate.trim() !== '');
-        if (nextFilled === undefined || leadingSpaces(nextFilled) <= indent) {
+        if (nextFilled <= index) {
+          nextFilled = index + 1;
+          while (nextFilled < lines.length && (lines[nextFilled] ?? '').trim() === '') {
+            nextFilled += 1;
+          }
+        }
+        const filledLine = lines[nextFilled];
+        if (filledLine === undefined || leadingSpaces(filledLine) <= indent) {
           break;
         }
         item.cuts.push(line.length);
@@ -1450,10 +1655,15 @@ const readList = (lines: string[], start: number) => {
     }
     items.push(item);
   }
-  return { ordered, isTaskList, startNumber: Number.parseInt(first?.[2] ?? '1', 10), items, end: index };
+  return { ordered, isTaskList, startNumber: Number.parseInt(first?.marker ?? '1', 10), items, end: index };
 };
 
-const parseList = (lines: string[], start: number, mentions?: MentionContext): [EditorNode, number] => {
+const parseList = (
+  lines: string[],
+  start: number,
+  mentions: MentionContext | undefined,
+  depth: number,
+): [EditorNode, number] => {
   const { ordered, isTaskList, startNumber, items, end } = readList(lines, start);
   return [
     {
@@ -1461,7 +1671,7 @@ const parseList = (lines: string[], start: number, mentions?: MentionContext): [
       ...(ordered ? { attrs: { start: startNumber } } : {}),
       content: items.map((item): EditorNode => {
         const itemLines = item.cuts.map((cut, offset) => (lines[item.start + offset] ?? '').slice(cut));
-        const body = parseBlocks(itemLines, mentions);
+        const body = parseBlocks(itemLines, mentions, depth + 1);
         return {
           type: isTaskList ? 'taskItem' : 'listItem',
           ...(isTaskList ? { attrs: { checked: item.checked } } : {}),
@@ -1484,8 +1694,9 @@ const closingFenceLine = (lines: string[], from: number, marker: string): number
   return lines.length;
 };
 
-const parseBlocks = (lines: string[], mentions?: MentionContext): EditorNode[] => {
+const parseBlocks = (lines: string[], mentions?: MentionContext, depth = 0): EditorNode[] => {
   const blocks: EditorNode[] = [];
+  const nests = depth < MAX_BLOCK_NESTING;
   let index = 0;
   while (index < lines.length) {
     const line = lines[index] ?? '';
@@ -1494,21 +1705,21 @@ const parseBlocks = (lines: string[], mentions?: MentionContext): EditorNode[] =
       continue;
     }
     refuseUnsupportedLine(line, lines[index + 1]);
-    const fence = FENCE_LINE.exec(line);
-    if (fence?.[1] !== undefined) {
-      const close = closingFenceLine(lines, index + 1, fence[1]);
+    const fence = fenceLine(line);
+    if (fence !== undefined) {
+      const close = closingFenceLine(lines, index + 1, fence.marker);
       const code = lines.slice(index + 1, close).join('\n');
       index = close + 1;
       blocks.push({
         type: 'codeBlock',
-        attrs: { language: fence[2] === '' ? null : (fence[2] ?? null) },
+        attrs: { language: fence.language === '' ? null : fence.language },
         ...(code === '' ? {} : { content: [{ type: 'text', text: code }] }),
       });
       continue;
     }
-    const heading = HEADING_LINE.exec(line);
-    if (heading?.[1] !== undefined) {
-      blocks.push(textBlock('heading', heading[2] ?? '', { level: heading[1].length }, mentions));
+    const heading = headingLine(line);
+    if (heading !== undefined) {
+      blocks.push(textBlock('heading', heading.text, { level: heading.level }, mentions));
       index += 1;
       continue;
     }
@@ -1517,17 +1728,17 @@ const parseBlocks = (lines: string[], mentions?: MentionContext): EditorNode[] =
       index += 1;
       continue;
     }
-    if (QUOTE_LINE.test(line)) {
+    if (nests && QUOTE_LINE.test(line)) {
       const quoted: string[] = [];
       while (index < lines.length && QUOTE_LINE.test(lines[index] ?? '')) {
         quoted.push(QUOTE_LINE.exec(lines[index] ?? '')?.[1] ?? '');
         index += 1;
       }
-      blocks.push({ type: 'blockquote', content: parseBlocks(quoted, mentions) });
+      blocks.push({ type: 'blockquote', content: parseBlocks(quoted, mentions, depth + 1) });
       continue;
     }
-    if (LIST_LINE.test(line)) {
-      const [list, nextIndex] = parseList(lines, index, mentions);
+    if (nests && listLine(line) !== undefined) {
+      const [list, nextIndex] = parseList(lines, index, mentions, depth);
       blocks.push(list);
       index = nextIndex;
       continue;
@@ -1549,6 +1760,7 @@ const parseBlocks = (lines: string[], mentions?: MentionContext): EditorNode[] =
 // and it reads escapes and code spans the way parseInline does.
 const mapInlineProse = (text: string, rewrite: (prose: string) => string): string => {
   const rewriteLines = (prose: string): string => prose.split('\n').map(rewrite).join('\n');
+  const codeSpanAt = codeSpanFinder(text);
   let mapped = '';
   let proseStart = 0;
   let index = 0;
@@ -1562,7 +1774,7 @@ const mapInlineProse = (text: string, rewrite: (prose: string) => string): strin
       index += 1;
       continue;
     }
-    const { run, close } = codeSpanAt(text, index);
+    const { run, close } = codeSpanAt(index);
     if (close === -1) {
       index += run.length;
       continue;
@@ -1576,13 +1788,15 @@ const mapInlineProse = (text: string, rewrite: (prose: string) => string): strin
 
 // The same for whole Markdown, following the blocks parseBlocks makes: a fence is code wherever it stands, also in a
 // quote or a list item, and a code span can run over the lines of one paragraph. Returns one line for each line given.
-const mapProseLines = (lines: string[], rewrite: (prose: string) => string): string[] => {
+const mapProseLines = (lines: string[], rewrite: (prose: string) => string, depth = 0): string[] => {
   const mapped: string[] = [];
+  const nests = depth < MAX_BLOCK_NESTING;
   // A quote or a list item: its lines are scanned without the part cut from the front of each, which is put back after.
   const pushContainer = (container: string[], cuts: number[]) => {
     const inner = mapProseLines(
       container.map((line, offset) => line.slice(cuts[offset])),
       rewrite,
+      depth + 1,
     );
     mapped.push(...container.map((line, offset) => `${line.slice(0, cuts[offset])}${inner[offset] ?? ''}`));
   };
@@ -1594,19 +1808,19 @@ const mapProseLines = (lines: string[], rewrite: (prose: string) => string): str
       index += 1;
       continue;
     }
-    const fence = FENCE_LINE.exec(line)?.[1];
+    const fence = fenceLine(line)?.marker;
     if (fence !== undefined) {
       const end = Math.min(closingFenceLine(lines, index + 1, fence) + 1, lines.length);
       mapped.push(...lines.slice(index, end));
       index = end;
       continue;
     }
-    if (HEADING_LINE.test(line)) {
+    if (headingLine(line) !== undefined) {
       mapped.push(mapInlineProse(line, rewrite));
       index += 1;
       continue;
     }
-    if (QUOTE_LINE.test(line)) {
+    if (nests && QUOTE_LINE.test(line)) {
       let end = index;
       while (end < lines.length && QUOTE_LINE.test(lines[end] ?? '')) {
         end += 1;
@@ -1619,7 +1833,7 @@ const mapProseLines = (lines: string[], rewrite: (prose: string) => string): str
       index = end;
       continue;
     }
-    if (LIST_LINE.test(line)) {
+    if (nests && listLine(line) !== undefined) {
       const list = readList(lines, index);
       for (const item of list.items) {
         pushContainer(lines.slice(item.start, item.start + item.cuts.length), item.cuts);
@@ -1674,9 +1888,9 @@ const sentinelMarkdown = (
   const keys = new Map<string, string>();
   const tokens = new Map<string, Member>();
   const marked = mapProse(markdown, (prose) =>
-    prose.replace(MENTION_PATTERN, (raw, name: string) => {
-      const member = members.get(normalizeName(name));
-      if (member === undefined) {
+    prose.replace(MENTION_PATTERN, (raw: string, name: string | undefined) => {
+      const member = name === undefined ? undefined : members.get(normalizeName(name));
+      if (name === undefined || member === undefined) {
         return raw;
       }
       const key = keys.get(normalizeName(name)) ?? `${nonce}x${keys.size}`;
@@ -1760,7 +1974,7 @@ const mentionOccurrences = (root: EditorNode, labels: string[]): (string | undef
 
 // Writes each mention node of `root` as @[Label] in the page's exported Markdown. The export prints a mention and
 // typed text that reads the same alike, so the two are told apart by their order in the editor document.
-const applyMentionSyntax = (markdown: string, root: EditorNode): string => {
+export const applyMentionSyntax = (markdown: string, root: EditorNode): string => {
   const carried = carriedMentionLabels(root);
   const labels = [...new Set(carried)];
   if (labels.length === 0) {
@@ -1791,24 +2005,28 @@ const applyMentionSyntax = (markdown: string, root: EditorNode): string => {
 };
 
 const markMentionsInOrder = (markdown: string, labels: string[]): string => {
-  const pending = [...labels];
+  // The label to place next and the pattern that finds it, kept from one line to the next.
+  let next = 0;
+  let pattern: { label: string; find: RegExp } | undefined;
   return mapProse(markdown, (prose) => {
-    let text = prose;
+    // The line is put together from its pieces: writing the whole line again for every mention takes seconds on a
+    // line that holds thousands of them.
+    let marked = '';
     let cursor = 0;
-    while (pending.length > 0) {
-      const label = pending[0] ?? '';
-      const pattern = new RegExp(`(?<![\\w@.])@${escapeRegExp(label)}(?![\\w@])`, 'g');
-      pattern.lastIndex = cursor;
-      const match = pattern.exec(text);
+    for (; next < labels.length; next += 1) {
+      const label = labels[next] ?? '';
+      if (pattern?.label !== label) {
+        pattern = { label, find: new RegExp(`(?<![\\w@.])@${escapeRegExp(label)}(?![\\w@])`, 'g') };
+      }
+      pattern.find.lastIndex = cursor;
+      const match = pattern.find.exec(prose);
       if (match === null) {
         break;
       }
-      const replacement = `@[${label}]`;
-      text = `${text.slice(0, match.index)}${replacement}${text.slice(match.index + match[0].length)}`;
-      cursor = match.index + replacement.length;
-      pending.shift();
+      marked += `${prose.slice(cursor, match.index)}@[${label}]`;
+      cursor = match.index + match[0].length;
     }
-    return text;
+    return `${marked}${prose.slice(cursor)}`;
   });
 };
 
@@ -1948,16 +2166,16 @@ export const markdownToBlocks = (markdown: string, mentions?: MentionContext): E
 const commentLine = (line: string, members: Map<string, Member>): EditorNode[] => {
   const nodes: EditorNode[] = [];
   let consumed = 0;
-  for (const match of line.matchAll(MENTION_PATTERN)) {
-    const member = members.get(normalizeName(match[1] ?? ''));
+  for (const mention of mentionsWritten(line)) {
+    const member = members.get(normalizeName(mention.name));
     if (member === undefined) {
       continue;
     }
-    if (match.index > consumed) {
-      nodes.push({ type: 'text', text: line.slice(consumed, match.index) });
+    if (mention.index > consumed) {
+      nodes.push({ type: 'text', text: line.slice(consumed, mention.index) });
     }
     nodes.push(mentionNode(member));
-    consumed = match.index + match[0].length;
+    consumed = mention.index + mention.raw.length;
   }
   if (consumed < line.length) {
     nodes.push({ type: 'text', text: line.slice(consumed) });
@@ -2247,15 +2465,31 @@ const TABLE_ROW = /^\|.*\|$/;
 // Docmost exports a header row as an empty header followed by that row in the body; writing it back would add a blank header row.
 export const restoreTableHeaders = (markdown: string): string => {
   const lines = markdown.split('\n');
-  for (let lineIndex = 0; lineIndex + 2 < lines.length; lineIndex++) {
+  // The restored lines are collected in a new array: cutting each empty header out of `lines` in place moves every
+  // line after it, which takes seconds on a page of many small tables.
+  const restored: string[] = [];
+  let lineIndex = 0;
+  while (lineIndex < lines.length) {
     const headerRow = lines[lineIndex] ?? '';
-    const separatorRow = lines[lineIndex + 1] ?? '';
-    const firstBodyRow = lines[lineIndex + 2] ?? '';
-    if (EMPTY_TABLE_ROW.test(headerRow) && TABLE_SEPARATOR_ROW.test(separatorRow) && TABLE_ROW.test(firstBodyRow)) {
-      lines.splice(lineIndex, 3, firstBodyRow, separatorRow);
+    const separatorRow = lines[lineIndex + 1];
+    const firstBodyRow = lines[lineIndex + 2];
+    if (
+      separatorRow !== undefined &&
+      firstBodyRow !== undefined &&
+      EMPTY_TABLE_ROW.test(headerRow) &&
+      TABLE_SEPARATOR_ROW.test(separatorRow) &&
+      TABLE_ROW.test(firstBodyRow)
+    ) {
+      // The body row becomes the header. The separator is read again as the row that follows it, as it was before.
+      restored.push(firstBodyRow);
+      lines[lineIndex + 2] = separatorRow;
+      lineIndex += 2;
+    } else {
+      restored.push(headerRow);
+      lineIndex += 1;
     }
   }
-  return lines.join('\n');
+  return restored.join('\n');
 };
 
 const toPage = ({ content, ...page }: z.infer<typeof pageSchema>): DocmostPage => ({
@@ -3320,7 +3554,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
     refused: string,
     stored?: Map<string, Member[]>,
   ): Promise<Map<string, Member>> => {
-    const written = [...text.matchAll(MENTION_PATTERN)].map((match) => (match[1] ?? '').trim());
+    const written = mentionsWritten(text).map((mention) => mention.name.trim());
     const names = [...new Set(written)];
     const members = new Map<string, Member>();
     for (const name of names) {
