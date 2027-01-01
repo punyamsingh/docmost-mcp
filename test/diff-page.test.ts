@@ -138,7 +138,7 @@ test('a moved block is a removal plus an addition, and context can be zero', asy
     await server.call('diff_page_versions', { pageId: 'p1', fromHistoryId: 'h-old', toHistoryId: 'h-new', context: 0 }),
   );
   assert.deepEqual(header.stats, { added: 1, removed: 1 });
-  assert.equal(diff, ['--- from', '+++ to', '@@ -0,0 +2,1 @@', '+Gamma', '@@ -4,1 +0,0 @@', '-Gamma'].join('\n'));
+  assert.equal(diff, ['--- from', '+++ to', '@@ -1,0 +2,1 @@', '+Gamma', '@@ -4,1 +4,0 @@', '-Gamma'].join('\n'));
 });
 
 test('omitting toHistoryId diffs the revision against the current page', async (t) => {
