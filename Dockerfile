@@ -7,4 +7,7 @@ COPY src ./src
 
 RUN npm ci --ignore-scripts && npm run build && npm prune --omit=dev
 
+# The server needs no root rights, and /app stays read-only to it.
+USER node
+
 ENTRYPOINT ["node", "build/index.js"]

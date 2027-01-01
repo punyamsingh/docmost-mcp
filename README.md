@@ -52,11 +52,11 @@ Docmost's official MCP server and API keys are part of its paid Enterprise editi
 | `create_comment` | Posts a page comment, an inline comment attached to a `quote` copied from `get_page`, or with `parentCommentId` a reply in that comment's thread |
 | `update_comment` | Replaces the text of one of the account's own comments, or resolves or reopens a thread with `resolved`; before Docmost 0.98 resolving needs an Enterprise licence |
 | `delete_comment` | Permanently deletes a comment and removes its highlight; a whole thread needs `deleteReplies` |
-| `upload_attachment` | Uploads an image or file (up to 50 MB), from a path on the server's machine or as base64 `content` with a `fileName`, to a page and returns a Markdown image or link to place with `replace_page_text` or `update_page` |
+| `upload_attachment` | Uploads an image or file (up to 50 MB), from a path in the server's files folder or as base64 `content` with a `fileName`, to a page and returns a Markdown image or link to place with `replace_page_text` or `update_page` |
 | `list_attachments` | Lists the files and images uploaded to a page, newest first, on Docmost 0.96 and newer |
 | `delete_attachment` | Permanently deletes a file from a page; needs space admin rights and Docmost 0.97 or newer |
-| `import_pages` | Creates pages from a `.md` or `.html` file, a `.zip`, or a folder, at the space root or under a parent page |
-| `export_pages` | Saves a page as a Markdown or HTML file, or as a `.zip` with its subpages or attachments, or a whole space as a `.zip`, which needs space admin rights, and returns the path and size |
+| `import_pages` | Creates pages from a `.md` or `.html` file, a `.zip`, or a folder in the server's files folder, at the space root or under a parent page |
+| `export_pages` | Saves a page as a Markdown or HTML file, or as a `.zip` with its subpages or attachments, or a whole space as a `.zip`, which needs space admin rights, in the server's files folder and returns the path and size |
 
 Every tool that takes a page accepts a page id, a slug id, or the page URL copied from the browser.
 
@@ -80,7 +80,9 @@ A whole-body rewrite can't be merged, so it is refused while someone with the pa
 
 ### Exports and imports
 
-Paths are on the machine running the server, which over HTTP is not the client's machine. An export given an existing folder saves under Docmost's file name, and refuses to replace a file unless `overwrite: true`. `import_pages` uses Docmost's own importer, which turns relative links into page links and uploads the images they point to; a folder is zipped first, and each subfolder becomes a page holding its files' pages. A single file must be under 30 MB, and `.docx` and `.pdf` need Docmost Enterprise. The server waits up to 2 minutes for a `.zip` or folder import, or `DOCMOST_IMPORT_WAIT_SECONDS`, then returns the import's task id if it is still running. With `parentPageId` the new pages are moved under that page; if the move fails they stay at the space root and the result says `moved: false` and why.
+`upload_attachment`, `import_pages` and `export_pages` read and write in one folder on the machine running the server: `DOCMOST_FILES_DIR`, or `docmost-files` in the home directory when that is unset. A relative path starts at that folder. A path outside it is refused, and so are names that start with a dot, links that lead out of the folder, and the server's own files. Text on a wiki page can steer a model, so the folder is the limit of what a misled call can read or replace. Over HTTP the folder is on the server, not on the client's machine, and paths are refused until `DOCMOST_FILES_DIR` is set there; `upload_attachment` still takes base64 `content`.
+
+An export given an existing folder saves under Docmost's file name, and refuses to replace a file unless `overwrite: true`. `import_pages` uses Docmost's own importer, which turns relative links into page links and uploads the images they point to; a folder is zipped first, and each subfolder becomes a page holding its files' pages. A single file must be under 30 MB and a `.zip` or folder under 200 MB, and `.docx` and `.pdf` need Docmost Enterprise. The server waits up to 2 minutes for a `.zip` or folder import, or `DOCMOST_IMPORT_WAIT_SECONDS`, then returns the import's task id if it is still running. With `parentPageId` the new pages are moved under that page; if the move fails they stay at the space root and the result says `moved: false` and why.
 
 ### Sections
 
@@ -171,7 +173,7 @@ To run the latest code on GitHub instead of the npm release, replace `@punyamsin
 
 The client stores these values in its own config file in plain text, the same as a `.env` file would, so use a config file only you can read.
 
-After the first login the session token is cached in `~/.cache/docmost-mcp/` (or `$XDG_CACHE_HOME/docmost-mcp/`), with file mode `600`. Restarting the client therefore does not open a new Docmost session each time. A new login happens automatically when the token expires or is revoked.
+After the first login the session token is cached in `~/.cache/docmost-mcp/` (or `$XDG_CACHE_HOME/docmost-mcp/`), with file mode `600` in a folder with mode `700`. The token is plain text, like the password in the client config, and a cache folder that another account owns is not used. Restarting the client therefore does not open a new Docmost session each time. A new login happens automatically when the token expires or is revoked.
 
 ### Accounts with MFA
 
@@ -187,7 +189,7 @@ cp .env.example .env # then fill in DOCMOST_URL, DOCMOST_EMAIL, DOCMOST_PASSWORD
 claude mcp add docmost --scope user -- node "$PWD/build/index.js"
 ```
 
-`.env` is git-ignored. Variables set in the client's config take precedence over it.
+`.env` is git-ignored, and only a clone reads it: the npm package, the Docker image and the desktop extension take their settings from the environment alone. Variables set in the client's config take precedence over the file.
 
 The server reaches Docmost's collaboration websocket at `DOCMOST_URL` + `/collab`. If your Docmost serves it elsewhere (its `COLLAB_URL` setting), set `DOCMOST_COLLAB_URL` to that address.
 
@@ -198,23 +200,24 @@ The server reaches Docmost's collaboration websocket at `DOCMOST_URL` + `/collab
 The server speaks stdio by default. To serve [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#streamable-http) instead, start it with `--http` or set `DOCMOST_MCP_PORT`:
 
 ```bash
+export DOCMOST_MCP_TOKEN="$(openssl rand -hex 32)"
 DOCMOST_URL=https://docs.example.com DOCMOST_EMAIL=you@example.com DOCMOST_PASSWORD='your-password' \
   npx -y @punyamsingh/docmost-mcp --http --port 3000
 ```
 
-Clients connect to `http://127.0.0.1:3000/mcp`, for example `claude mcp add --transport http docmost http://127.0.0.1:3000/mcp`.
+Clients connect to `http://127.0.0.1:3000/mcp` and send the token, for example `claude mcp add --transport http docmost http://127.0.0.1:3000/mcp --header "Authorization: Bearer $DOCMOST_MCP_TOKEN"`.
 
 | Flag | Environment variable | Default |
 | --- | --- | --- |
 | `--port` | `DOCMOST_MCP_PORT` | `3000` |
 | `--host` | `DOCMOST_MCP_HOST` | `127.0.0.1` |
-| | `DOCMOST_MCP_TOKEN` | none |
+| | `DOCMOST_MCP_TOKEN` | required |
 
-The server still logs in to Docmost with its own `DOCMOST_*` variables, so every client that reaches it acts as that one account. When `DOCMOST_MCP_TOKEN` is set, each request must send `Authorization: Bearer <token>`. The server refuses to bind to anything but a loopback address without a token, and serves plain HTTP, so put it behind a TLS proxy before exposing it to a network.
+The server still logs in to Docmost with its own `DOCMOST_*` variables, so every client that reaches it acts as that one account. The server does not start over HTTP without `DOCMOST_MCP_TOKEN`, a secret of at least 16 characters, and each request must send it as `Authorization: Bearer <token>`. That holds on a loopback address too, since every program and account on the machine can reach a loopback port. A request that a web page sends from another origin is refused. The server serves plain HTTP, so put it behind a TLS proxy before exposing it to a network.
 
 ### Read-only mode
 
-Set `DOCMOST_READ_ONLY=true` to offer only the tools that leave Docmost unchanged: reading, searching, listing and exporting. The tools that write are not listed at all, so the model never sees them.
+Set `DOCMOST_READ_ONLY=true` to offer only the tools that leave Docmost unchanged: reading, searching, listing and exporting. The tools that write are not listed at all, so the model never sees them. `export_pages` stays, and saves only into the files folder described under [Exports and imports](#exports-and-imports).
 
 ## Limitations
 
@@ -224,6 +227,7 @@ Set `DOCMOST_READ_ONLY=true` to offer only the tools that leave Docmost unchange
 - The HTTP transport is stateless: it keeps no MCP sessions, so it sends no server-initiated notifications and serves no `GET` stream.
 - A `find_pages` search offers a `nextCursor` only when a full page of results came back. Docmost drops pages the account can't open after counting, so a short page can still have more results after it.
 - Docmost returns revisions only as editor JSON, so `get_page` converts them to Markdown itself when reading one. Footnotes become `[^n]` definitions, tabs become `####` headings, link previews become links, a pages-by-label block becomes its heading, and a recently-updated block becomes `[recently updated pages]`. A synced block's source is rendered in place, and a reference to one elsewhere is `[synced block from page <id>]` rather than the source body. Diagrams and other embeds come back as a link or are left out. `get_page` with `diffFrom` diffs those Markdown renderings, so a change Markdown cannot show, such as colour or a comment highlight, may not appear. The current page body still comes from Docmost's own Markdown export.
+- The server does not follow redirects, so a login is never sent on to another address. `DOCMOST_URL` has to be the address that serves Docmost, with `https://` when Docmost redirects `http://` to it.
 - Accounts with MFA need `DOCMOST_AUTH_TOKEN`, which has to be copied again from a browser whenever the session expires.
 - When the collaboration websocket can't be reached, `replace_page_text` falls back to writing the saved page. Docmost saves what people type 10 to 45 seconds after they type it, so in that case text typed in that window by someone with the page open can be lost.
 - Docmost's import task doesn't record the pages it created, so `import_pages` takes the space's new root pages as the import's. A root page someone else creates in that space during the import is reported, and moved under `parentPageId`, with it.

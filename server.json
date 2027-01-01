@@ -54,6 +54,12 @@
           "format": "boolean"
         },
         {
+          "name": "DOCMOST_FILES_DIR",
+          "description": "The one folder upload_attachment, import_pages and export_pages read and write. Defaults to docmost-files in the home directory",
+          "isRequired": false,
+          "format": "filepath"
+        },
+        {
           "name": "DOCMOST_IMPORT_WAIT_SECONDS",
           "description": "Seconds to wait for a .zip or folder import before returning its task id if it is still running. Defaults to 120",
           "isRequired": false,
