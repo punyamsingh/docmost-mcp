@@ -380,8 +380,13 @@ const TABLE = '| Name |\n| --- |\n| Ada |';
 const lookups = (docmost: { requests: { endpoint: string; body: Record<string, unknown> }[] }) =>
   docmost.requests.filter((entry) => entry.endpoint === '/search/suggest').map((entry) => entry.body.query);
 
-const lastCreated = (docmost: { requests: { endpoint: string; body: Record<string, unknown> }[] }) =>
-  docmost.requests.filter((entry) => entry.endpoint === '/pages/create').at(-1)?.body.content;
+// The token a mention is written as for Docmost's Markdown parser, with its random part left out.
+const TOKEN = '\uE000#0\uE001';
+
+const lastCreated = (docmost: { requests: { endpoint: string; body: Record<string, unknown> }[] }) => {
+  const content = docmost.requests.filter((entry) => entry.endpoint === '/pages/create').at(-1)?.body.content;
+  return typeof content === 'string' ? content.replace(/\uE000[0-9a-f]{12}x(\d+)\uE001/g, '\uE000#$1\uE001') : content;
+};
 
 test('@[text] in a fence inside a blockquote or a list item is code when written and when read', async (t) => {
   const stored = mention('Priya Sharma', PRIYA.id);
@@ -426,10 +431,7 @@ test('@[text] in a fence inside a blockquote or a list item is code when written
       spaceId: SPACE_ID,
     }),
   );
-  assert.equal(
-    lastCreated(docmost),
-    `${TABLE}\n\n> \`\`\`\n> @[Priya Sharma]\n> \`\`\`\n\nAsk \uE000priya sharma\uE001.`,
-  );
+  assert.equal(lastCreated(docmost), `${TABLE}\n\n> \`\`\`\n> @[Priya Sharma]\n> \`\`\`\n\nAsk ${TOKEN}.`);
 
   assert.equal(
     await bodyOf(server, 'p1'),
@@ -483,7 +485,7 @@ test('a code span runs to a backtick run of its own length, over single backtick
   );
   assert.equal(
     lastCreated(docmost),
-    `${TABLE}\n\nRun \`\`echo \` @[Priya Sharma]\`\` and \`first\n@[Priya Sharma] second\`, then ask \uE000priya sharma\uE001.`,
+    `${TABLE}\n\nRun \`\`echo \` @[Priya Sharma]\`\` and \`first\n@[Priya Sharma] second\`, then ask ${TOKEN}.`,
   );
 
   // Docmost reads a table row by row, so a stray backtick in one row does not reach into the next.
@@ -494,7 +496,225 @@ test('a code span runs to a backtick run of its own length, over single backtick
       spaceId: SPACE_ID,
     }),
   );
-  assert.equal(lastCreated(docmost), '| Name |\n| --- |\n| Ada ` |\n| \uE000priya sharma\uE001 ` |');
+  assert.equal(lastCreated(docmost), `| Name |\n| --- |\n| Ada \` |\n| ${TOKEN} \` |`);
 
   assert.equal(await bodyOf(server, 'p1'), 'Run ``echo ` @Priya Sharma`` and ask @[Priya Sharma].');
+});
+
+test('get_page marks the mention node, not typed text that reads the same', async (t) => {
+  const { docmost, server } = await startHarness(
+    t,
+    [
+      makePage({
+        id: 'p1',
+        markdown: 'Literal @Priya Sharma; owner @Priya Sharma.',
+        json: doc(paragraph(text('Literal @Priya Sharma; owner '), mention('Priya Sharma', PRIYA.id), text('.'))),
+      }),
+      // A name that starts another, a name printed with an escape, and a name that runs into the next word.
+      makePage({
+        id: 'p2',
+        markdown: '@Priya Sharma, @Priya Sharma, @dev\\_ops and @Priyanka; not @Priya\\_Sharma or **@Priya** Sharma.',
+        json: doc(
+          paragraph(
+            mention('Priya', 'user-3', 'm1'),
+            text(' Sharma, '),
+            mention('Priya Sharma', PRIYA.id, 'm2'),
+            text(', '),
+            mention('dev_ops', 'user-4', 'm3'),
+            text(' and '),
+            mention('Priya', 'user-3', 'm4'),
+            text('nka; not @Priya_Sharma or '),
+            text('@Priya', [{ type: 'bold' }]),
+            text(' Sharma.'),
+          ),
+        ),
+      }),
+      // The export left one of the two mentions out, so the order cannot be trusted: the first match is taken.
+      makePage({
+        id: 'p3',
+        markdown: 'Ask @Priya Sharma.',
+        json: doc(
+          paragraph(text('Ask '), mention('Priya Sharma', PRIYA.id, 'm1'), mention('Priya Sharma', PRIYA.id, 'm2')),
+        ),
+      }),
+    ],
+    { members: [PRIYA] },
+  );
+
+  const body = await bodyOf(server, 'p1');
+  assert.equal(body, 'Literal @Priya Sharma; owner @[Priya Sharma].');
+  assert.equal(
+    await bodyOf(server, 'p2'),
+    '@[Priya] Sharma, @[Priya Sharma], @[dev_ops] and @[Priya]nka; not @Priya\\_Sharma or **@Priya** Sharma.',
+  );
+  assert.equal(await bodyOf(server, 'p3'), 'Ask @[Priya Sharma].');
+
+  resultOf(await server.call('update_page', { pageId: 'p1', markdown: body }));
+  assert.deepEqual(
+    docmost.page('p1')?.json?.content?.[0]?.content?.map((node) => node.text ?? node.attrs?.entityId),
+    ['Literal @Priya Sharma; owner ', PRIYA.id, '.'],
+  );
+});
+
+test('rewriting a body keeps the account each stored mention points to', async (t) => {
+  const formerId = 'user-9';
+  const { docmost, server } = await startHarness(
+    t,
+    [
+      makePage({
+        id: 'p1',
+        markdown: 'Ask @Priya Sharma today.',
+        json: doc(paragraph(text('Ask '), mention('Priya Sharma', formerId), text(' today.'))),
+      }),
+      makePage({
+        id: 'p2',
+        markdown: '# Owners\n\nOwner: @Priya Sharma.\n\n# Notes\n\nNone.',
+        json: doc(
+          { type: 'heading', attrs: { level: 1 }, content: [text('Owners')] },
+          paragraph(text('Owner: '), mention('Priya Sharma', formerId), text('.')),
+          { type: 'heading', attrs: { level: 1 }, content: [text('Notes')] },
+          paragraph(text('None.')),
+        ),
+      }),
+      makePage({
+        id: 'p3',
+        markdown: '@Priya Sharma and @Priya Sharma',
+        json: doc(
+          paragraph(mention('Priya Sharma', PRIYA.id, 'm1'), text(' and '), mention('Priya Sharma', formerId, 'm2')),
+        ),
+      }),
+    ],
+    // The account the pages mention no longer carries the name; another member does.
+    { members: [PRIYA] },
+  );
+  const entityIds = (pageId: string) => mentionsIn(docmost.page(pageId)?.json).map((node) => node.attrs?.entityId);
+
+  resultOf(await server.call('update_page', { pageId: 'p1', markdown: `${await bodyOf(server, 'p1')}\n\nDone.` }));
+  assert.deepEqual(entityIds('p1'), [formerId]);
+  assert.deepEqual(lookups(docmost), []);
+
+  // One mention more than the page held: it cannot be told from the stored one, whose account differs.
+  const writes = docmost.writes().length;
+  refusal(
+    await server.call('update_page', { pageId: 'p1', markdown: 'Ask @[Priya Sharma] today.\n\nAlso @[Priya Sharma].' }),
+    /mentions an account as "@\[Priya Sharma\]" that is not the member now named that.*Nothing changed\./,
+  );
+  assert.equal(docmost.writes().length, writes);
+
+  resultOf(
+    await server.call('update_page', { pageId: 'p2', heading: 'Owners', markdown: 'Owned by @[Priya Sharma].' }),
+  );
+  docmost.saveLive('p2');
+  assert.deepEqual(entityIds('p2'), [formerId]);
+
+  // A mention added outside the section that held the stored one is a new mention of the member named so now.
+  resultOf(await server.call('update_page', { pageId: 'p2', heading: 'Notes', markdown: 'Ask @[Priya Sharma].' }));
+  docmost.saveLive('p2');
+  assert.deepEqual(entityIds('p2'), [formerId, PRIYA.id]);
+
+  refusal(
+    await server.call('update_page', { pageId: 'p3', markdown: '@[Priya Sharma] and @[Priya Sharma]' }),
+    /mentions different members as "@\[Priya Sharma\]", and Markdown cannot tell them apart\. Nothing changed\./,
+  );
+  assert.deepEqual(entityIds('p3'), [PRIYA.id, formerId]);
+});
+
+test('a body with a mention and inline Markdown only Docmost reads goes to its parser', async (t) => {
+  const { docmost, server } = await startHarness(t, [], { members: [PRIYA] });
+  const formatOf = async (markdown: string) => {
+    resultOf(await server.call('create_page', { title: 'Plan', markdown, spaceId: SPACE_ID }));
+    return docmost.requests.filter((entry) => entry.endpoint === '/pages/create').at(-1)?.body.format;
+  };
+
+  assert.equal(await formatOf('Owner @[Priya Sharma]. Formula $x$.'), 'markdown');
+  assert.equal(lastCreated(docmost), `Owner ${TOKEN}. Formula $x$.`);
+  for (const inline of [
+    'An <u>underlined</u> word.',
+    'Fish &amp; chips.',
+    'A note[^1].',
+    '==Marked==.',
+    'See https://example.com/docs.',
+    'See www.example.com.',
+    'A [link](https://example.com "Title").',
+    'A [link][docs].',
+  ]) {
+    assert.equal(await formatOf(`Owner @[Priya Sharma]. ${inline}`), 'markdown', inline);
+  }
+  assert.equal(
+    await formatOf('Owner @[Priya Sharma]. A [link](https://example.com), <https://example.com> and `$x$`.'),
+    'json',
+  );
+  for (const page of docmost.pages()) {
+    docmost.saveLive(page.id);
+    assert.equal(mentionsIn(page.json).length, 1, page.markdown);
+    assert.equal(JSON.stringify(page.json).includes('\uE000'), false, page.markdown);
+  }
+});
+
+test('text saved without its mentions comes back with the page and what was left undone', async (t) => {
+  const { docmost, server } = await startHarness(t, [makePage({ id: 'p1', markdown: 'Intro.' })], {
+    members: [PRIYA],
+    collabUrl: await closedPortUrl(),
+  });
+  const markdown = `${TABLE}\n\nAsk @[Priya Sharma].`;
+
+  docmost.failEndpoint('/pages/update', 500, 'Docmost is restarting');
+  const created = resultOf(await server.call('create_page', { title: 'Plan', markdown, spaceId: SPACE_ID }));
+  assert.match(
+    created.mentionsFailed,
+    /^The text was saved to page created2, but its mentions were not made: .+\. A placeholder between the characters U\+E000 and U\+E001 stands where each of @\[Priya Sharma\] belongs\. Do not repeat this call/,
+  );
+  assert.equal(docmost.page(created.id)?.title, 'Plan');
+  assert.equal(docmost.requests.filter((entry) => entry.endpoint === '/pages/create').length, 1);
+
+  docmost.restoreEndpoint('/pages/update');
+  docmost.onRequest((request) => {
+    if (request.endpoint === '/pages/update') {
+      docmost.failEndpoint('/pages/info', 500, 'Docmost is restarting');
+    }
+  });
+  const appended = resultOf(await server.call('update_page', { pageId: 'p1', markdown, operation: 'append' }));
+  assert.equal(appended.id, 'p1');
+  assert.match(appended.mentionsFailed, /^The text was saved to page p1, but its mentions were not made: /);
+  assert.equal(docmost.writes().filter((write) => write.body.operation === 'append').length, 1);
+});
+
+test('a member name that reads as Markdown is still made a mention by the Docmost parser', async (t) => {
+  const starred = { id: 'user-3', name: 'Priya *Sharma*' };
+  const { docmost, server } = await startHarness(t, [], { members: [starred], markdownEmphasis: true });
+
+  const created = resultOf(
+    await server.call('create_page', {
+      title: 'Plan',
+      markdown: `${TABLE}\n\nAsk @[Priya *Sharma*] and *nobody else*.`,
+      spaceId: SPACE_ID,
+    }),
+  );
+  assert.equal(created.mentionsFailed, undefined);
+  docmost.saveLive(created.id);
+  const saved = docmost.page(created.id)?.json;
+  assert.deepEqual(
+    mentionsIn(saved).map((node) => [node.attrs?.label, node.attrs?.entityId]),
+    [[starred.name, starred.id]],
+  );
+  assert.equal(JSON.stringify(saved).includes('\uE000'), false);
+  assert.equal(JSON.stringify(saved).includes('nobody else'), true);
+});
+
+test('mentions are made from the saved page when the live document does not hold the write yet', async (t) => {
+  const { docmost, server } = await startHarness(t, [], { members: [PRIYA] });
+  docmost.setCollabMode('staleLoad');
+
+  const created = resultOf(
+    await server.call('create_page', {
+      title: 'Plan',
+      markdown: `${TABLE}\n\nAsk @[Priya Sharma].`,
+      spaceId: SPACE_ID,
+    }),
+  );
+  assert.equal(created.mentionsFailed, undefined);
+  const saved = docmost.page(created.id)?.json;
+  assert.equal(mentionsIn(saved).length, 1);
+  assert.equal(JSON.stringify(saved).includes('\uE000'), false);
+  assert.ok(docmost.writes().some((write) => write.body.format === 'json' && write.body.operation === 'replace'));
 });
