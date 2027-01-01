@@ -58,7 +58,8 @@ test('a malformed request target gets 404 and the HTTP server keeps serving', as
   const url = await server.listening();
 
   for (const target of ['//[', 'http://[/mcp', '/\\[', '//%', 'http://', '//:0:0/mcp']) {
-    assert.equal(await rawStatus(url, target), 'HTTP/1.1 404 Not Found', target);
+    // Node's HTTP parser may turn a target down itself, with 400, before the server sees it.
+    assert.match(await rawStatus(url, target), /^HTTP\/1\.1 (404 Not Found|400 Bad Request)$/, target);
   }
   assert.equal((await post(url, { Authorization: `Bearer ${TOKEN}` })).status, 200);
   assert.equal(await rawStatus(url, '/mcp?x=//['), 'HTTP/1.1 401 Unauthorized');
