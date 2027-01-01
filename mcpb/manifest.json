@@ -1,11 +1,13 @@
 {
   "manifest_version": "0.3",
-  "name": "docmost-opraite",
-  "display_name": "Docmost (Opraite)",
-  "version": "2.2.1-opraite.1",
-  "description": "Read, search and edit Opraite's Docmost (docs.opraite.pt) from Claude with your own Docmost account.",
-  "author": { "name": "Opraite", "email": "dev@opraite.com" },
-  "repository": { "type": "git", "url": "https://github.com/CodigoDidatico/docmost-mcp" },
+  "name": "docmost-mcp",
+  "display_name": "Docmost (self-hosted)",
+  "version": "2.2.1",
+  "description": "Read, search and edit a self-hosted Docmost wiki from Claude with your own Docmost account.",
+  "author": { "name": "Punyam Singh" },
+  "repository": { "type": "git", "url": "https://github.com/punyamsingh/docmost-mcp" },
+  "homepage": "https://github.com/punyamsingh/docmost-mcp#readme",
+  "support": "https://github.com/punyamsingh/docmost-mcp/issues",
   "license": "MIT",
   "server": {
     "type": "node",
@@ -14,7 +16,7 @@
       "command": "node",
       "args": ["${__dirname}/server/build/index.js"],
       "env": {
-        "DOCMOST_URL": "https://docs.opraite.pt",
+        "DOCMOST_URL": "${user_config.url}",
         "DOCMOST_EMAIL": "${user_config.email}",
         "DOCMOST_PASSWORD": "${user_config.password}",
         "DOCMOST_READ_ONLY": "${user_config.read_only}"
@@ -22,10 +24,16 @@
     }
   },
   "user_config": {
+    "url": {
+      "type": "string",
+      "title": "Docmost URL",
+      "description": "The address of your Docmost, for example https://docs.example.com.",
+      "required": true
+    },
     "email": {
       "type": "string",
       "title": "Docmost email",
-      "description": "The email you use to sign in to docs.opraite.pt.",
+      "description": "The email you use to sign in to your Docmost.",
       "required": true
     },
     "password": {
@@ -37,8 +45,8 @@
     },
     "read_only": {
       "type": "boolean",
-      "title": "Read-only",
-      "description": "Keep on to only read and search. Turn off to let Claude create and edit pages as you.",
+      "title": "Read-only for Docmost",
+      "description": "Keep on so Claude cannot change anything in Docmost: no creating or editing pages, only reading, searching and exporting. Exports can still write files to this computer. Turn off to let Claude create and edit pages as you.",
       "default": true
     }
   },
