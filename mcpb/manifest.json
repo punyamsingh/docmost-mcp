@@ -1,0 +1,50 @@
+{
+  "manifest_version": "0.3",
+  "name": "docmost-opraite",
+  "display_name": "Docmost (Opraite)",
+  "version": "2.2.1-opraite.1",
+  "description": "Read, search and edit Opraite's Docmost (docs.opraite.pt) from Claude with your own Docmost account.",
+  "author": { "name": "Opraite", "email": "dev@opraite.com" },
+  "repository": { "type": "git", "url": "https://github.com/CodigoDidatico/docmost-mcp" },
+  "license": "MIT",
+  "server": {
+    "type": "node",
+    "entry_point": "server/build/index.js",
+    "mcp_config": {
+      "command": "node",
+      "args": ["${__dirname}/server/build/index.js"],
+      "env": {
+        "DOCMOST_URL": "https://docs.opraite.pt",
+        "DOCMOST_EMAIL": "${user_config.email}",
+        "DOCMOST_PASSWORD": "${user_config.password}",
+        "DOCMOST_READ_ONLY": "${user_config.read_only}"
+      }
+    }
+  },
+  "user_config": {
+    "email": {
+      "type": "string",
+      "title": "Docmost email",
+      "description": "The email you use to sign in to docs.opraite.pt.",
+      "required": true
+    },
+    "password": {
+      "type": "string",
+      "title": "Docmost password",
+      "description": "Stored in your system keychain. Never shared.",
+      "sensitive": true,
+      "required": true
+    },
+    "read_only": {
+      "type": "boolean",
+      "title": "Read-only",
+      "description": "Keep on to only read and search. Turn off to let Claude create and edit pages as you.",
+      "default": true
+    }
+  },
+  "tools_generated": true,
+  "compatibility": {
+    "platforms": ["darwin", "win32"],
+    "runtimes": { "node": ">=22.18.0" }
+  }
+}

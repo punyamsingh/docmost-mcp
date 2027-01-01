@@ -142,7 +142,7 @@ test('reads a revision as Markdown converted from its editor JSON', async (t) =>
     [
       '## Plan',
       '',
-      'Ship **soon** with [docs](https://example.test/docs), @Test Account and `a_b*c` but 2\\*3\\_4.',
+      'Ship **soon** with [docs](https://example.test/docs), @[Test Account] and `a_b*c` but 2\\*3\\_4.',
       '',
       '- one',
       '  - nested',
@@ -350,7 +350,7 @@ test('get_workspace returns the workspace, the signed-in account and the spaces'
   assert.deepEqual(resultOf(await server.call('get_workspace')), {
     workspace: { id: WORKSPACE.id, name: WORKSPACE.name, memberCount: 2 },
     account: { id: ACCOUNT.id, name: ACCOUNT.name, email: EMAIL, role: 'owner' },
-    spaces: [{ id: 'space-1', name: 'General', slug: 'general' }],
+    spaces: [{ id: 'space-1', name: 'General', slug: 'general', watching: false }],
   });
 });
 

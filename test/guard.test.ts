@@ -22,7 +22,7 @@ test('a replace on a page with a mention and a comment is refused and nothing is
   assert.equal(result.isError, true);
   assert.equal(
     result.text,
-    'Refused: Page p1 holds content Markdown cannot carry (mention, comment), which rewriting the body would delete. Use append or prepend, or edit it in Docmost.',
+    'Refused: Page p1 holds content Markdown cannot carry (comment), which rewriting the body would delete. Use append or prepend, or edit it in Docmost.',
   );
   assert.equal(docmost.writes().length, 0);
 });
@@ -52,7 +52,13 @@ const mergedCellTable: EditorNode = {
 };
 
 const lossyCases: [string, EditorNode][] = [
-  ['mention', paragraph(mention)],
+  [
+    'mention',
+    paragraph({
+      type: 'mention',
+      attrs: { id: 'page-mention', label: 'Notes', entityType: 'page', entityId: 'page-9' },
+    }),
+  ],
   ['drawio', { type: 'drawio', attrs: { src: '/api/files/a/diagram.svg' } }],
   ['excalidraw', { type: 'excalidraw', attrs: { src: '/api/files/b/diagram.svg' } }],
   ['embed', { type: 'embed', attrs: { src: 'https://www.youtube.com/embed/x', provider: 'youtube' } }],
