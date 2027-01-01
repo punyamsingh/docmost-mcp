@@ -153,6 +153,42 @@ test('creates and moves a page immediately before or after a sibling', async (t)
   assert.equal(docmost.requests.filter((request) => request.endpoint === '/pages/create').length, creates);
 });
 
+// Sibling number `index` in sidebar order: a position key that sorts by index.
+const siblingPosition = (index: number) =>
+  `a0${[676, 26, 1].map((place) => String.fromCharCode(97 + (Math.floor(index / place) % 26))).join('')}`;
+
+const manySiblings = (count: number) => [
+  makePage({ id: 'mover', position: 'a1aaa' }),
+  ...Array.from({ length: count }, (_, index) => makePage({ id: `s${index}`, position: siblingPosition(index) })),
+];
+
+test('places a page next to a sibling that is past the first 1000 pages of its parent', async (t) => {
+  const { docmost, server } = await startHarness(t, manySiblings(1002));
+  const positionOf = (id: string) => docmost.page(id)?.position ?? '';
+
+  const beforeLate = await server.call('move_page', { pageId: 'mover', beforePageId: 's1001' });
+  assert.equal(beforeLate.isError, false, beforeLate.text);
+  assert.ok(positionOf('mover') > positionOf('s1000') && positionOf('mover') < positionOf('s1001'));
+
+  // s998 is the last sibling in the first 1000 listed, so the page that follows it is past them.
+  const afterEdge = await server.call('move_page', { pageId: 'mover', afterPageId: 's998' });
+  assert.equal(afterEdge.isError, false, afterEdge.text);
+  assert.ok(positionOf('mover') > positionOf('s998') && positionOf('mover') < positionOf('s999'));
+});
+
+test('refuses to place a page among more siblings than can be checked', async (t) => {
+  const { docmost, server } = await startHarness(t, manySiblings(10_001), { sidebarPageSize: 5000 });
+
+  const result = await server.call('move_page', { pageId: 'mover', afterPageId: 's3' });
+  assert.equal(result.isError, true);
+  assert.equal(
+    result.text,
+    'There are more than 10000 pages at that space root, too many to check where the page goes. Nothing changed.',
+  );
+  assert.equal(docmost.page('mover')?.position, 'a1aaa');
+  assert.deepEqual(pageMoveRequests(docmost.requests), []);
+});
+
 test('move_page refuses anchors in the wrong order, the page itself, or the same sibling twice', async (t) => {
   const { docmost, server } = await startHarness(t, [
     makePage({ id: 'a', position: 'a0aaa' }),

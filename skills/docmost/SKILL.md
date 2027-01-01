@@ -14,7 +14,7 @@ Server: Docmost (Community edition). MCP: `@punyamsingh/docmost-mcp`. It signs i
 1. `find_pages` per space (`spaceId`), not workspace-wide only; 2-3 query variants (synonyms, and each language the wiki is written in).
 2. `get_page` each hit (`outline` first on long pages); record title, URL, `updatedAt`.
 3. `list_comments` (`includeResolved` when history matters). Open threads = open questions; cite them.
-4. Claim looks stale: `list_page_history`, then `diff_page_versions` (`fromHistoryId`, optional `toHistoryId`; without it, against the current page) to see what changed and who changed it.
+4. Claim looks stale: `list_page_history`, then `diff_page_versions` (`fromHistoryId`, optional `toHistoryId`; without it, against the current page) to see what changed. The diff names only the author of the older revision; `list_page_history` says who saved each revision. When `truncated` is true the diff is partial and cannot be continued: raise `maxLines`, or read both revisions with `get_page` `historyId`, before reporting what changed.
 5. Cross-check other sources the user names (an issue tracker, a repository's docs) when relevant. Report each source with its date.
 
 ## Writing
@@ -23,7 +23,7 @@ Server: Docmost (Community edition). MCP: `@punyamsingh/docmost-mcp`. It signs i
 - Small change: `replace_page_text` with text copied exactly from `get_page` (merges live with open editors).
 - One section: `update_page` with `heading` (replace, append, prepend, delete).
 - Table rows: `update_page` with `rows` (one array per row, one cell per column; `table` picks one of several). Works on pages with comments, mentions or diagrams.
-- Whole body: `update_page` replace with `expectedUpdatedAt` from the read. Refused on pages holding comments, diagrams or embeds: edit by section instead.
+- Whole body: `update_page` replace with `expectedUpdatedAt` from the read. Refused on pages holding comments, dates, diagrams or embeds: edit by section instead.
 - New page: `create_page` with `parentPageId`; order with `beforePageId` / `afterPageId`. Verify with `list_pages` (`depth` for the tree).
 - Images and files: `upload_attachment` (`filePath`, or base64 `content` with `fileName`), then place the returned Markdown.
 - Comments: page-level, inline with `quote`, or a reply with `parentCommentId`. Resolve with `update_comment` `resolved`.
@@ -34,7 +34,7 @@ Server: Docmost (Community edition). MCP: `@punyamsingh/docmost-mcp`. It signs i
 - Ask the user before `delete_page` (moves to trash), `delete_comment` or `delete_attachment` (permanent), moving pages between spaces, or space edits.
 
 ## Staying informed
-- `list_notifications` (`type`: `direct` for mentions, comments and the like; `updates` for page changes) shows what needs attention; `mark_notifications_read` only after acting on them.
+- `list_notifications` (`type`: `direct` for mentions, comments and the like; `updates` for page changes) shows what needs attention. After acting on some, `mark_notifications_read` with their `notificationIds`. `all` also marks notifications nobody has read yet (later pages, new arrivals): use it only when the user asks to clear the inbox.
 - `set_watch` on the pages and spaces you own, so their changes reach your notifications. `get_space` and `get_workspace` show `watching`.
 - `list_favorites` lists this account's favorites, newest first. Pass `type` `page` or `space`; with `type` set, `spaceId` keeps one space. Follow `nextCursor`.
 - `update_favorite` sets `favorite` true to add, or false to remove, one page (`pageId`) or one space (`spaceId`). Repeating it changes nothing.
@@ -98,7 +98,7 @@ Visual rules:
 - Overall verdict as one page-level comment.
 - The author answers in the thread, fixes the text, then resolves (`update_comment` `resolved`). Only the reviewer reopens.
 - A page is not final while it has open threads; `list_comments` shows them.
-- To show what changed since the last review: `diff_page_versions` from the revision that was reviewed.
+- To show what changed since the last review: `diff_page_versions` from the revision that was reviewed. A `truncated` diff is not the whole change; do not give a verdict from it alone.
 
 ### Maintenance
 - Update "last reviewed" whenever you confirm a page is still right.
@@ -110,7 +110,7 @@ Visual rules:
 - Toggles: `<details>` with a `<summary>` line.
 - Dates: `<time data-type="date" datetime="YYYY-MM-DD"></time>`, also in table cells.
 - Math: `$inline$`, `$$` blocks. Mermaid: a fenced code block with language `mermaid`.
-- A section edit (`update_page` with `heading`) cannot write tables, images, callouts or HTML: use `replace_page_text`, `update_page` with `rows` for table rows, or `update_page` without `heading`.
+- A section edit (`update_page` with `heading`) cannot write tables, images, callouts or HTML, except the date element above: use `replace_page_text`, `update_page` with `rows` for table rows, or `update_page` without `heading`. Write dates with a section edit or in table rows, since a whole-body replace is refused on a page that holds one.
 - Draw.io and Excalidraw diagrams, synced blocks and the space home page are set in the Docmost editor. Page icons: `update_page` `icon`.
 - A section replace or delete is refused when it would remove a diagram, footnote, tabs or a synced block; a comment on replaced text keeps its thread and loses only the highlight.
 - Saved revisions render footnotes as `[^n]`, tabs as `####` headings and synced-block references as a placeholder; read the source page for their content.
