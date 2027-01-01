@@ -22,7 +22,7 @@ That is all Claude Code needs; config for Claude Desktop, Cursor and VS Code is 
 Docmost's official MCP server and API keys are part of its paid Enterprise edition. This server needs neither. It logs in with a normal Docmost account and calls the same API the Docmost web app uses. Since Docmost v0.70 that API accepts and returns Markdown, and the server converts it to and from its editor format.
 
 - **Markdown in and out**: pages come back as Markdown and are written from Markdown.
-- **Safe edits**: an optional stale-write check stops a replace from overwriting someone else's newer change, and rewrites that would delete comments, mentions or diagrams are refused.
+- **Safe edits**: an optional stale-write check stops a replace from overwriting someone else's newer change, and rewrites that would delete comments, page mentions or diagrams are refused. Member mentions written as `@[Full Name]` are kept.
 - **Live collaboration**: text edits are made in the live document, the way Docmost's own editor makes them, so they merge with whatever people with the page open are typing.
 - **Any page reference**: a page id, slug id or the URL copied from the browser.
 
@@ -30,19 +30,26 @@ Docmost's official MCP server and API keys are part of its paid Enterprise editi
 
 | Tool | What it does |
 |---|---|
-| `get_workspace` | Returns the workspace with its member count, the account the server is signed in as with its email and role, and the spaces it can see with their ids |
+| `get_workspace` | Returns the workspace with its member count, the account the server is signed in as with its email and role, and the spaces it can see with their ids and whether this account watches each one |
+| `get_space` | Returns one space, with its description, visibility, member count, this account's role, whether this account watches it, and its home page |
 | `list_members` | Lists the workspace's members with names, emails and roles, optionally filtered by name or email |
+| `list_notifications` | Lists this account's notifications, newest first, with how many are still unread; `type` selects direct notices, page updates, or both |
+| `mark_notifications_read` | Marks notifications read by id, or all of them, and returns the unread count |
+| `set_watch` | Watches or unwatches one page or one space |
+| `list_favorites` | Lists this account's favorites, newest first, on Docmost 0.80 and newer; `type` selects pages or spaces, and with `type` set `spaceId` keeps one space. Template favorites are included when Docmost returns them |
+| `update_favorite` | Adds or removes one favorite page or space; adding a favorite that already exists, or removing one that does not, changes nothing |
 | `create_space` | Creates a space with a name and slug; needs a workspace admin |
 | `update_space` | Renames a space or changes its slug or description; needs space admin rights |
-| `list_pages` | Lists the root pages of a space, or the children of a page, with each page's `updatedAt` on Docmost 0.97 and newer |
+| `list_pages` | Lists the root pages of a space, or the children of a page, with each page's `updatedAt` on Docmost 0.97 and newer; `depth` nests the tree that many levels |
 | `find_pages` | Finds pages by full-text `query`, by `label` (Docmost 0.90 and newer) or in a space's trash with `inTrash`; with none of those, lists recently updated pages; optionally within one space, paged by `cursor` |
 | `get_page` | Returns a page as Markdown, 500 lines at a time by default, with its id, space, parent, URL, `updatedAt`, the path of pages above it and, on Docmost 0.90 and newer, its labels; or one heading's `section`; or, with `outline`, only its headings and their line numbers; with `historyId`, reads a saved revision instead |
 | `list_page_history` | Lists a page's saved revisions, newest first, with author, contributors and time |
+| `diff_page_versions` | Compares two revisions, or a revision with the current page, as a line-by-line unified diff of their Markdown |
 | `list_page_links` | Lists the pages linking to a page, or the pages it links to, on Docmost 0.90 and newer |
-| `create_page` | Creates a page from Markdown, at a space root or under a parent page |
+| `create_page` | Creates a page from Markdown, at a space root or under a parent page, optionally immediately before or after a sibling |
 | `update_page` | Replaces, appends to or prepends to a page body, or with `heading` only that heading's section, which can also be deleted; with `rows`, adds rows to a table in place; can rename the page or change its icon; in a call of their own, adds and removes labels by name |
 | `replace_page_text` | Replaces an exact piece of text in a page, in place when it is plain text, leaving the rest of the page as it is |
-| `move_page` | Moves a page and its subpages under another page or to a space root, including into another space; with `copy`, copies them there without comments, or next to the original when no destination is given |
+| `move_page` | Moves a page and its subpages under another page or to a space root, including into another space, optionally immediately before or after a sibling; with `copy`, copies them there without comments, or next to the original when no destination is given |
 | `delete_page` | Moves a page and its subpages to the space's trash; never deletes permanently |
 | `restore_page` | Restores a page and its subpages from the trash, or with `historyId` puts a saved revision back as the page's body and title, diagrams, mentions and formatting included |
 | `list_comments` | Lists a page's open comment threads with their replies, or every thread with `includeResolved` |
@@ -57,15 +64,19 @@ Docmost's official MCP server and API keys are part of its paid Enterprise editi
 
 Every tool that takes a page accepts a page id, a slug id, or the page URL copied from the browser.
 
+`list_favorites` pages with `cursor`. Docmost applies `spaceId` only when `type` is set, so a space filter needs `type` too. `update_favorite` turns `favorite` true into an add and false into a remove, and either one is safe to repeat.
+
 Every tool except `get_page` publishes an output schema and returns its result as structured content as well as JSON text. `get_page` returns text only, because some clients give the model just the structured half, where a page's Markdown would arrive as one escaped JSON string.
 
-`get_workspace` returns at most 1000 spaces and `list_pages` at most 1000 pages; a longer list comes with a note saying it was cut short.
+`get_workspace` returns at most 1000 spaces and `list_pages` at most 1000 pages; a longer list comes with a note saying it was cut short. `list_pages` with `depth` walks the sidebar one level per request and nests the result, still within that 1000-page cap. The deepest level keeps `hasChildren` and does not include another `children` array.
+
+`beforePageId` and `afterPageId` on `create_page` and `move_page` place a page immediately before or after a sibling, using the same fractional position keys as Docmost's sidebar. Docmost's create endpoint has no position field, so a new page is appended and then moved. Giving both ids requires those two siblings to be next to each other.
 
 Pass the `updatedAt` from `get_page` as `expectedUpdatedAt` to `update_page`, and the change is refused if someone changed the page in the meantime. `replace_page_text` reads the current body itself, so it applies on top of other people's changes as long as the text still matches exactly once.
 
 When `oldText` and `newText` are plain text and each match sits inside one paragraph, heading or code block, `replace_page_text` changes just that text in the page's live document, over Docmost's collaboration websocket, the same connection Docmost's editor uses. The change merges with what anyone with the page open is typing, and comments, mentions, colours and everything else on the page are kept. The new text takes the formatting of the text it replaces, as typing over a selection does in the editor. Docmost saves the change within 45 seconds, so the result's `updatedAt` is `null`; `editedInPlace` and `liveMerge` say which way the edit went. If the websocket can't be reached within 10 seconds, the edit is written to the saved page instead and `liveMergeSkipped` says why.
 
-Otherwise, for example when the new text has Markdown formatting or the match crosses a line break or a mention, the edit rewrites the whole body from Markdown, as an `update_page` replace does. Content that Markdown cannot carry would be deleted, so the server refuses such a rewrite on any page that holds it: mentions, comments, highlights, coloured or underlined text, drawio and excalidraw diagrams, embeds, attachments, merged table cells, and any block type it does not recognise. Append and prepend only add blocks, so they still work on those pages.
+Otherwise, for example when the new text has Markdown formatting or the match crosses a line break or a mention, the edit rewrites the whole body from Markdown, as an `update_page` replace does. Content that Markdown cannot carry would be deleted, so the server refuses such a rewrite on any page that holds it: mentions of pages, comments, highlights, coloured or underlined text, drawio and excalidraw diagrams, embeds, attachments, merged table cells, and any block type it does not recognise. A member mention is carried: `get_page` shows it as `@[Full Name]`, and writing that back keeps the mention. Append and prepend only add blocks, so they still work on those pages.
 
 A whole-body rewrite can't be merged, so it is refused while someone with the page open has typing that Docmost hasn't saved yet; retry a minute later. Append and prepend are merged by Docmost, so they always go through.
 
@@ -79,15 +90,15 @@ Paths are on the machine running the server, which over HTTP is not the client's
 
 `update_page` with a `heading` finds that heading by its text, ignoring case and any leading `#`, and works on everything below it down to the next heading of the same or a higher level, subsections included. `replace` keeps the heading and swaps what is under it, `prepend` adds content right under the heading, `append` adds it after the last subsection, and `delete` removes the heading too. A heading that appears twice is refused, as the section would be ambiguous.
 
-The change is made in the page's live document, like `replace_page_text`, so it merges with what people with the page open are typing, and diagrams, mentions and comments outside the section are kept. When the websocket can't be reached, the saved page's editor content is changed instead. The new content is Markdown with headings, paragraphs, bullet, numbered and task lists, code blocks, quotes, horizontal rules, bold, italic, strikethrough, inline code, links and dates written as `<time data-type="date" datetime="YYYY-MM-DD"></time>`; tables, images, callouts and other HTML are refused, so use `replace_page_text`, `update_page` with `rows`, or `update_page` without `heading`, for those. Comments whose highlighted text is replaced or deleted keep their thread but lose the highlight, and the result's `commentHighlightsRemoved` says how many.
+The change is made in the page's live document, like `replace_page_text`, so it merges with what people with the page open are typing, and diagrams, mentions and comments outside the section are kept. When the websocket can't be reached, the saved page's editor content is changed instead. The new content is Markdown with headings, paragraphs, bullet, numbered and task lists, code blocks, quotes, horizontal rules, bold, italic, strikethrough, inline code, links and dates written as `<time data-type="date" datetime="YYYY-MM-DD"></time>`; tables, images, callouts and other HTML are refused, so use `replace_page_text`, `update_page` with `rows`, or `update_page` without `heading`, for those. Replacing or deleting a section is refused when that part holds content Markdown cannot carry, such as a diagram, a footnote, tabs or a synced block, so the edit cannot remove it. Append and prepend only add blocks, so they still work there. Comments whose highlighted text is replaced or deleted keep their thread but lose the highlight, and the result's `commentHighlightsRemoved` says how many.
 
 ### Table rows
 
-`update_page` with `rows` adds rows to an existing table without rewriting the page, so it works on pages that hold dates, mentions, comments or diagrams, where a whole-body replace is refused. Each row is an array with one cell per column, in the table's column order; cells take the same inline Markdown as sections, dates included. Rows go after the last row, or with `operation: "prepend"` right below the header row; `replace` and `delete` are refused, and so are `markdown`, `title` and `icon` in the same call. When the page, or the `heading` section given, holds several top-level tables, `table` picks one, counting from 1. A row with the wrong number of cells, and a table with merged cells, are refused. Like section edits, the rows go into the live document and fall back to the saved page when the websocket can't be reached.
+`update_page` with `rows` adds rows to an existing table without rewriting the page, so it works on pages that hold dates, mentions, comments or diagrams, where a whole-body replace is refused. Each row is an array with one cell per column, in the table's column order; cells take the same inline Markdown as sections, dates and `@[Full Name]` mentions included. Rows go after the last row, or with `operation: "prepend"` right below the header row; `replace` and `delete` are refused, and so are `markdown`, `title` and `icon` in the same call. When the page, or the `heading` section given, holds several top-level tables, `table` picks one, counting from 1. A row with the wrong number of cells, and a table with merged cells, are refused. Like section edits, the rows go into the live document and fall back to the saved page when the websocket can't be reached.
 
 ### Comments
 
-Comment text is plain text: blank lines start new paragraphs, and `@[Full Name]` mentions the one member with that name, which notifies them. A name that matches no member, or several, refuses the call before anything is posted.
+Comment text is plain text: blank lines start new paragraphs, and `@[Full Name]` mentions the one member with that name, which notifies them. The same `@[Full Name]` in a page body, on `create_page`, `update_page` and a Markdown `replace_page_text`, mentions that member too. A name that matches no member, or several, refuses the call before anything is written. An email address, a bare `@name`, and `@[text]` inside code stay ordinary text. `get_page` renders a member mention as `@[Full Name]`, so reading a page and writing the body back keeps it. A page mention in a saved revision is a link to `/p/<slugId>`. Writing that link back does not recreate the mention, so a whole-body replace is still refused while the page holds one.
 
 An inline comment's `quote` must appear exactly once inside one paragraph or heading, without crossing a mention or sitting in a code block or on text that already has a comment. The server finds it in the page's live document and sends its position with the comment, and Docmost adds the highlight, as it does in its own editor. The server then waits up to 5 seconds for the highlight; if it doesn't appear, the comment still exists and the result says `anchored: false`.
 
@@ -132,6 +143,8 @@ Add the following to the client's MCP config (`claude_desktop_config.json`, `~/.
   }
 }
 ```
+
+Claude Desktop can also install the server as a desktop extension (`.mcpb`), which asks for the Docmost address and login in a settings form instead of a config file: see [docs/claude-desktop-install.md](docs/claude-desktop-install.md).
 
 ### VS Code
 
@@ -206,11 +219,11 @@ Set `DOCMOST_READ_ONLY=true` to offer only the tools that leave Docmost unchange
 ## Limitations
 
 - No tools for permissions.
-- Mentions are looked up through Docmost's people search, 100 people at a time; when 100 or more people match a name, uniqueness can't be confirmed and the mention is refused.
+- Mentions in pages and comments are looked up through Docmost's people search, 100 people at a time; when 100 or more people match a name, uniqueness can't be confirmed and the mention is refused. Whether Docmost notifies the member about a page-body mention written this way needs a check on a live 0.97 or 0.98 server: the mention is a real editor node with `creatorId` set, and Docmost queues that notification when it saves the collaborative document, only for someone who was not already mentioned and is not the author.
 - `delete_comment` checks a thread for replies just before deleting it. A reply posted in the moment between that check and the delete is deleted with the thread, because Docmost's delete can't be made conditional.
 - The HTTP transport is stateless: it keeps no MCP sessions, so it sends no server-initiated notifications and serves no `GET` stream.
 - A `find_pages` search offers a `nextCursor` only when a full page of results came back. Docmost drops pages the account can't open after counting, so a short page can still have more results after it.
-- Docmost returns revisions only as editor JSON, so `get_page` converts them to Markdown itself when reading one; content Markdown can't hold, such as diagrams or embeds, comes back as a link or is left out.
+- Docmost returns revisions only as editor JSON, so `get_page` converts them to Markdown itself when reading one. Footnotes become `[^n]` definitions, tabs become `####` headings, link previews become links, a pages-by-label block becomes its heading, and a recently-updated block becomes `[recently updated pages]`. A synced block's source is rendered in place, and a reference to one elsewhere is `[synced block from page <id>]` rather than the source body. Diagrams and other embeds come back as a link or are left out. `diff_page_versions` diffs those Markdown renderings, so a change Markdown cannot show, such as colour or a comment highlight, may not appear. The current page body still comes from Docmost's own Markdown export.
 - Accounts with MFA need `DOCMOST_AUTH_TOKEN`, which has to be copied again from a browser whenever the session expires.
 - When the collaboration websocket can't be reached, `replace_page_text` falls back to writing the saved page. Docmost saves what people type 10 to 45 seconds after they type it, so in that case text typed in that window by someone with the page open can be lost.
 - Docmost's import task doesn't record the pages it created, so `import_pages` takes the space's new root pages as the import's. A root page someone else creates in that space during the import is reported, and moved under `parentPageId`, with it.

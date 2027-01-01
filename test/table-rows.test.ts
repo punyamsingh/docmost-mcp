@@ -31,8 +31,10 @@ const contactLog = () =>
     ),
   );
 
+const PRIYA = { id: 'user-2', name: 'Priya Sharma' };
+
 const harness = async (t: TestContext, mode: Mode, json: EditorNode = contactLog()) => {
-  const { docmost, server } = await startHarness(t, [makePage({ id: 'p1', json })]);
+  const { docmost, server } = await startHarness(t, [makePage({ id: 'p1', json })], { members: [PRIYA] });
   if (mode === 'saved') {
     docmost.setCollabMode('notFound');
   }
@@ -109,6 +111,20 @@ for (const mode of MODES) {
         ['', 'Left a message.'],
       ],
     );
+  });
+
+  test(`[${mode}] writes @[Full Name] in a cell as a mention and refuses an unknown name`, async (t) => {
+    const { add, saved } = await harness(t, mode);
+    const { summary, text: output } = await add({ rows: [['@[Priya Sharma]', 'owner']] });
+    assert.ok(summary, output);
+    const mention = rowsOf(saved())[2]?.content?.[0]?.content?.[0]?.content?.[0];
+    assert.equal(mention?.type, 'mention');
+    assert.equal(mention?.attrs?.entityId, PRIYA.id);
+
+    const unknown = await add({ rows: [['@[Nobody]', 'x']] });
+    assert.equal(unknown.isError, true);
+    assert.match(unknown.text, /no member is named "Nobody"/);
+    assert.equal(rowsOf(saved()).length, 3);
   });
 
   test(`[${mode}] picks a table by number within a heading's section`, async (t) => {
