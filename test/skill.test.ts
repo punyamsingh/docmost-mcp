@@ -19,6 +19,8 @@ const MERMAID_KEYWORDS = new Set([
   'pie',
 ]);
 const LABELS = new Set(['decision', 'runbook', 'reference', 'draft', 'deprecated']);
+// Fields of the header get_page prints above a diff. get_page returns text, so no schema lists them.
+const DIFF_HEADER_FIELDS = new Set(['truncated']);
 
 type Schema = { [key: string]: unknown };
 
@@ -49,7 +51,7 @@ type Served = { tools: Set<string>; fields: Set<string>; values: Set<string> };
 // The names in backticks that the server does not serve, by the kind of name each one looks like.
 const unservedNames = (skill: string, served: Served) => {
   const names = [...new Set([...skill.matchAll(/`([^`\s]+)`/g)].map((match) => match[1] ?? ''))].filter(
-    (name) => !MERMAID_KEYWORDS.has(name) && !LABELS.has(name),
+    (name) => !MERMAID_KEYWORDS.has(name) && !LABELS.has(name) && !DIFF_HEADER_FIELDS.has(name),
   );
   return {
     tools: names.filter((name) => /^[a-z]+(_[a-z]+)+$/.test(name) && !served.tools.has(name)),
