@@ -19,7 +19,8 @@
         "DOCMOST_URL": "${user_config.url}",
         "DOCMOST_EMAIL": "${user_config.email}",
         "DOCMOST_PASSWORD": "${user_config.password}",
-        "DOCMOST_READ_ONLY": "${user_config.read_only}"
+        "DOCMOST_READ_ONLY": "${user_config.read_only}",
+        "DOCMOST_FILES_DIR": "${user_config.files_dir}"
       }
     }
   },
@@ -46,8 +47,15 @@
     "read_only": {
       "type": "boolean",
       "title": "Read-only for Docmost",
-      "description": "Keep on so Claude cannot change anything in Docmost: no creating or editing pages, only reading, searching and exporting. Exports can still write files to this computer. Turn off to let Claude create and edit pages as you.",
+      "description": "Keep on so Claude cannot change anything in Docmost: no creating or editing pages, only reading, searching and exporting. Exports still save files, only into the files folder below. Turn off to let Claude create and edit pages as you.",
       "default": true
+    },
+    "files_dir": {
+      "type": "directory",
+      "title": "Files folder",
+      "description": "The one folder Claude may export pages to, and read uploads and imports from. Nothing else on this computer is read or written.",
+      "default": "${HOME}/docmost-files",
+      "required": false
     }
   },
   "tools_generated": true,

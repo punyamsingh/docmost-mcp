@@ -22,7 +22,7 @@ console.log = console.error;
 let docmostClient: DocmostClient | undefined;
 
 const getClient = (): DocmostClient => {
-  docmostClient ??= createDocmostClient(loadConfig());
+  docmostClient ??= createDocmostClient(loadConfig({ http: httpConfig !== undefined }));
   return docmostClient;
 };
 
@@ -212,14 +212,15 @@ const outputPathSchema = z
   .string()
   .min(1)
   .describe(
-    "File path on the machine running this server, or an existing folder to save under Docmost's file name; ~ means the home directory.",
+    "File path in the server's files folder (DOCMOST_FILES_DIR, by default docmost-files in the home directory), or an existing folder there to save under Docmost's file name; a relative path starts at that folder.",
   );
 
 const overwriteSchema = z.boolean().optional().describe('Replace an existing file at that path; defaults to false.');
 
+// With overwrite an export replaces a file on the server's machine, so clients are told it can destroy something.
 const exportAnnotations = {
   readOnlyHint: false,
-  destructiveHint: false,
+  destructiveHint: true,
   idempotentHint: false,
   openWorldHint: true,
 };
@@ -1704,7 +1705,7 @@ const createServer = (): McpServer => {
     {
       title: 'Upload a file to a Docmost page',
       description:
-        'Uploads an image or file of up to 50 MB to a page, read from filePath on the machine running this server or given as fileName and base64 content, and returns its URL and a Markdown image or link to place in the page with replace_page_text or update_page.',
+        "Uploads an image or file of up to 50 MB to a page, read from filePath in the server's files folder or given as fileName and base64 content, and returns its URL and a Markdown image or link to place in the page with replace_page_text or update_page.",
       inputSchema: {
         pageId: pageReferenceSchema,
         filePath: z
@@ -1712,7 +1713,7 @@ const createServer = (): McpServer => {
           .min(1)
           .optional()
           .describe(
-            'Path to the file on the machine running this server; ~ means the home directory. Omit when passing content.',
+            "Path to the file in the server's files folder (DOCMOST_FILES_DIR, by default docmost-files in the home directory); a relative path starts at that folder. Omit when passing content.",
           ),
         fileName: z
           .string()
@@ -1778,7 +1779,7 @@ const createServer = (): McpServer => {
     {
       title: 'Export Docmost pages to a file',
       description:
-        'Saves a page as a Markdown or HTML file, or as a .zip when it includes subpages or attachments, or every page of a space as a .zip, which needs space admin rights, to a path on the machine running this server and returns the path and size.',
+        "Saves a page as a Markdown or HTML file, or as a .zip when it includes subpages or attachments, or every page of a space as a .zip, which needs space admin rights, to a path in the server's files folder and returns the path and size.",
       inputSchema: {
         pageId: pageReferenceSchema.optional().describe('The page to export; give this or spaceId.'),
         spaceId: z.string().min(1).optional().describe('Space id from get_workspace, to export the whole space.'),
@@ -1824,13 +1825,13 @@ const createServer = (): McpServer => {
     {
       title: 'Import files as Docmost pages',
       description:
-        "Creates pages from a .md or .html file, a .zip, or a folder of them on the machine running this server through Docmost's importer, which nests pages by folder, links pages and uploads images, at the space root or under parentPageId.",
+        "Creates pages from a .md or .html file, a .zip, or a folder of them in the server's files folder through Docmost's importer, which nests pages by folder, links pages and uploads images, at the space root or under parentPageId.",
       inputSchema: {
         path: z
           .string()
           .min(1)
           .describe(
-            'Path to a .md, .html or .zip file or a folder on the machine running this server; ~ means the home directory.',
+            "Path to a .md, .html or .zip file or a folder in the server's files folder (DOCMOST_FILES_DIR, by default docmost-files in the home directory); a relative path starts at that folder.",
           ),
         spaceId: z
           .string()

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { z } from 'zod';
@@ -15,6 +15,8 @@ export type DocmostConfig = {
   sessionFile: string;
   collabUrl: string;
   importWaitMs: number;
+  /** The one folder the file tools read and write, or undefined when local paths are off. */
+  filesDir: string | undefined;
 };
 
 export const packageRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -27,13 +29,23 @@ const envFilePath = join(packageRoot, '.env');
 
 const cacheDirectory = join(process.env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'docmost-mcp');
 
+// A .env file is a convenience of a source checkout. An installed package never reads one, so a file that lands in
+// its folder cannot change how the server starts.
+const isCheckout = existsSync(join(packageRoot, '.git'));
+let envFileLoaded = false;
+
 const loadEnvFile = () => {
-  if (existsSync(envFilePath)) {
-    process.loadEnvFile(envFilePath);
+  if (envFileLoaded || !isCheckout || !existsSync(envFilePath)) {
+    return;
   }
+  envFileLoaded = true;
+  process.loadEnvFile(envFilePath);
+  console.error(`Loaded settings from ${envFilePath}.`);
 };
 
-export const loadConfig = (): DocmostConfig => {
+export const DEFAULT_FILES_DIR = join(homedir(), 'docmost-files');
+
+export const loadConfig = ({ http }: { http: boolean }): DocmostConfig => {
   loadEnvFile();
 
   const tokenSetting = process.env.DOCMOST_AUTH_TOKEN?.trim().replace(/^authToken=/, '') || undefined;
@@ -47,7 +59,7 @@ export const loadConfig = (): DocmostConfig => {
   ).filter((variableName) => !process.env[variableName]);
   if (missingVariables.length > 0) {
     throw new Error(
-      `Missing ${missingVariables.join(', ')}. Pass them as env vars in your MCP client config, or put them in ${envFilePath}.${authToken === undefined ? ' For an account with MFA, set DOCMOST_AUTH_TOKEN instead of the email and password.' : ''}`,
+      `Missing ${missingVariables.join(', ')}. Pass them as env vars in your MCP client config${isCheckout ? `, or put them in ${envFilePath}` : ''}.${authToken === undefined ? ' For an account with MFA, set DOCMOST_AUTH_TOKEN instead of the email and password.' : ''}`,
     );
   }
 
@@ -63,6 +75,14 @@ export const loadConfig = (): DocmostConfig => {
     );
   }
 
+  const filesSetting = process.env.DOCMOST_FILES_DIR?.trim();
+  // Over HTTP the caller is another machine, so local paths stay off until the server's owner names a folder.
+  const filesDir = filesSetting
+    ? resolve(filesSetting.replace(/^~(?=$|[\\/])/, homedir()))
+    : http
+      ? undefined
+      : DEFAULT_FILES_DIR;
+
   return {
     baseUrl,
     email,
@@ -71,6 +91,7 @@ export const loadConfig = (): DocmostConfig => {
     sessionFile: join(cacheDirectory, `session-${accountKey}.json`),
     collabUrl: collabUrl.toString(),
     importWaitMs: importWaitSeconds * 1000,
+    filesDir,
   };
 };
 
@@ -89,8 +110,10 @@ export const loadReadOnly = (): boolean => {
 export type HttpConfig = {
   host: string;
   port: number;
-  token: string | undefined;
+  token: string;
 };
+
+const MIN_TOKEN_LENGTH = 16;
 
 export const isLoopbackHost = (host: string) =>
   host === 'localhost' || host === '::1' || (isIP(host) === 4 && host.startsWith('127.'));
@@ -111,9 +134,12 @@ export const loadHttpConfig = (args: string[]): HttpConfig | undefined => {
     throw new Error(`Invalid port ${portText}; pass --port or DOCMOST_MCP_PORT as a number from 0 to 65535.`);
   }
   const host = values.host ?? (process.env.DOCMOST_MCP_HOST || '127.0.0.1');
-  const token = process.env.DOCMOST_MCP_TOKEN || undefined;
-  if (!isLoopbackHost(host) && token === undefined) {
-    throw new Error(`Set DOCMOST_MCP_TOKEN to serve on ${host}; without a token the server only binds to loopback.`);
+  // Loopback is no exception: every other program and account on the machine can reach a loopback port.
+  const token = process.env.DOCMOST_MCP_TOKEN ?? '';
+  if (token.length < MIN_TOKEN_LENGTH) {
+    throw new Error(
+      `Set DOCMOST_MCP_TOKEN to a secret of at least ${MIN_TOKEN_LENGTH} characters to serve over HTTP; clients send it as a Bearer token.`,
+    );
   }
   return { host, port, token };
 };

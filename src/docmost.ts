@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import type { Stats } from 'node:fs';
+import { chmod, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, extname, join, resolve } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { crc32 } from 'node:zlib';
@@ -13,7 +14,7 @@ import {
   openLiveDocument,
   type LiveDocument,
 } from './collab.js';
-import type { DocmostConfig } from './config.js';
+import { packageRoot, type DocmostConfig } from './config.js';
 import { unifiedDiff } from './diff.js';
 import { positionBetween } from './position.js';
 
@@ -377,9 +378,41 @@ const zipStored = (entries: ZipEntry[]) => {
   return Buffer.concat([...localParts, ...centralParts, end]);
 };
 
-const localPath = (filePath: string): string => resolve(filePath.replace(/^~(?=$|\/)/, homedir()));
+const isMissing = (error: unknown) => error instanceof Error && 'code' in error && error.code === 'ENOENT';
 
-const readFolderEntries = async (folder: string, zipFolder: string): Promise<ZipEntry[]> => {
+/** The real location of a path that may not exist yet, with links followed in the part that exists. */
+const realPathOf = async (target: string): Promise<string | undefined> => {
+  const missing: string[] = [];
+  let existing = target;
+  for (;;) {
+    try {
+      return join(await realpath(existing), ...missing);
+    } catch (error) {
+      const parent = dirname(existing);
+      // A link that points nowhere reads as missing but would be written through, so it does not count as missing.
+      const isLink = await lstat(existing).then(
+        () => true,
+        () => false,
+      );
+      if (!isMissing(error) || isLink || parent === existing) {
+        return undefined;
+      }
+      missing.unshift(basename(existing));
+      existing = parent;
+    }
+  }
+};
+
+const isOutside = (fromFolder: string) =>
+  fromFolder === '..' || fromFolder.startsWith(`..${sep}`) || isAbsolute(fromFolder);
+
+// POSIX only: Windows has no user ids, and there the profile folder's access list does this job.
+const ownedByThisUser = (stats: Stats) => typeof process.getuid !== 'function' || stats.uid === process.getuid();
+
+// A folder or .zip is read into memory whole, so its size is capped.
+const MAX_IMPORT_BYTES = 200 * 1024 * 1024;
+
+const readFolderEntries = async (folder: string, zipFolder: string, budget: { bytes: number }): Promise<ZipEntry[]> => {
   const entries: ZipEntry[] = [];
   for (const item of await readdir(folder, { withFileTypes: true })) {
     const itemPath = join(folder, item.name);
@@ -388,8 +421,14 @@ const readFolderEntries = async (folder: string, zipFolder: string): Promise<Zip
       continue;
     }
     if (item.isDirectory()) {
-      entries.push(...(await readFolderEntries(itemPath, name)));
+      entries.push(...(await readFolderEntries(itemPath, name, budget)));
     } else if (item.isFile()) {
+      budget.bytes -= (await stat(itemPath)).size;
+      if (budget.bytes < 0) {
+        throw new DocmostError(
+          'Refused: the folder holds more than 200 MB, too much to import in one call. Nothing was created.',
+        );
+      }
       entries.push({ name, contents: await readFile(itemPath) });
     }
   }
@@ -2232,12 +2271,23 @@ const readErrorMessage = async (response: Response): Promise<string> => {
 };
 
 const request = async (url: string, init: RequestInit): Promise<Response> => {
+  let response: Response;
   try {
-    return await fetch(url, init);
+    // Following a redirect would send the request, with its password, session or file, to an address nobody set.
+    response = await fetch(url, { ...init, redirect: 'manual' });
   } catch (error) {
     const reason = error instanceof Error && error.cause instanceof Error ? error.cause.message : String(error);
     throw new DocmostError(`Could not reach ${url}: ${reason}`);
   }
+  if (response.status >= 300 && response.status < 400) {
+    const location = response.headers.get('location');
+    const destination = location !== null && URL.canParse(location, url) ? new URL(location, url).origin : undefined;
+    void response.body?.cancel();
+    throw new DocmostError(
+      `${new URL(url).origin} answered with a redirect${destination === undefined ? '' : ` to ${destination}`}, which this server does not follow. Set DOCMOST_URL to the address that serves Docmost.`,
+    );
+  }
+  return response;
 };
 
 const EMPTY_TABLE_ROW = /^\|(?:\s*\|)+$/;
@@ -2287,8 +2337,12 @@ export const createDocmostClient = (config: DocmostConfig) => {
 
   const readCachedToken = async (): Promise<string | undefined> => {
     try {
+      // A session file that is a link, or that another account wrote, is not this account's session.
+      const fileStats = await lstat(config.sessionFile);
       const cachedSession = sessionFileSchema.safeParse(JSON.parse(await readFile(config.sessionFile, 'utf8')));
       if (
+        fileStats.isFile() &&
+        ownedByThisUser(fileStats) &&
         cachedSession.success &&
         cachedSession.data.baseUrl === config.baseUrl &&
         cachedSession.data.email === config.email
@@ -2299,6 +2353,29 @@ export const createDocmostClient = (config: DocmostConfig) => {
       // no usable cached session; a fresh login follows
     }
     return undefined;
+  };
+
+  const saveSession = async (token: string) => {
+    const folder = dirname(config.sessionFile);
+    await mkdir(folder, { recursive: true, mode: 0o700 });
+    const folderStats = await lstat(folder);
+    // A cache folder that is a link, or that another account owns, could hand the session to someone else.
+    if (!folderStats.isDirectory() || !ownedByThisUser(folderStats)) {
+      return;
+    }
+    await chmod(folder, 0o700);
+    // Written under a new name and moved into place, so a file planted at the session path is replaced, not followed.
+    const temporary = join(folder, `session-${randomUUID()}.tmp`);
+    try {
+      await writeFile(temporary, JSON.stringify({ baseUrl: config.baseUrl, email: config.email, token }), {
+        mode: 0o600,
+        flag: 'wx',
+      });
+      await rename(temporary, config.sessionFile);
+    } catch (error) {
+      await rm(temporary, { force: true });
+      throw error;
+    }
   };
 
   const login = async (): Promise<string> => {
@@ -2323,13 +2400,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
       );
     }
 
-    await mkdir(dirname(config.sessionFile), { recursive: true, mode: 0o700 })
-      .then(() =>
-        writeFile(config.sessionFile, JSON.stringify({ baseUrl: config.baseUrl, email: config.email, token }), {
-          mode: 0o600,
-        }),
-      )
-      .catch(() => undefined);
+    await saveSession(token).catch(() => undefined);
     return token;
   };
 
@@ -3759,8 +3830,45 @@ export const createDocmostClient = (config: DocmostConfig) => {
     };
   };
 
+  let ownFolders: Promise<string[]> | undefined;
+
+  /**
+   * The full path of a file tool's argument, which has to lie in the files folder. Page text can steer an agent, so
+   * a path it passes is not trusted to stay clear of the account's other files.
+   */
+  const localPath = async (filePath: string, nothing: string): Promise<string> => {
+    const filesDir = config.filesDir;
+    if (filesDir === undefined) {
+      throw new DocmostError(
+        `Refused: local file paths are off on this server until DOCMOST_FILES_DIR names the folder it may read and write. ${nothing}`,
+      );
+    }
+    const target = resolve(filesDir, filePath.replace(/^~(?=$|[\\/])/, homedir()));
+    const refuse = (reason: string) => new DocmostError(`Refused: ${target} ${reason} ${nothing}`);
+    const [root, real] = await Promise.all([realPathOf(filesDir), realPathOf(target)]);
+    if (root === undefined || real === undefined) {
+      throw refuse('could not be followed to a real location.');
+    }
+    const inFilesDir = relative(root, real);
+    if (isOutside(inFilesDir)) {
+      throw refuse(
+        `is outside ${filesDir}, the only folder this server reads and writes. Use a path in that folder, or set DOCMOST_FILES_DIR to another one.`,
+      );
+    }
+    if (inFilesDir.split(sep).some((name) => name.startsWith('.'))) {
+      throw refuse('has a name that starts with a dot; this server leaves hidden files and folders alone.');
+    }
+    ownFolders ??= Promise.all(
+      [packageRoot, dirname(config.sessionFile)].map(async (folder) => (await realPathOf(folder)) ?? folder),
+    );
+    if ((await ownFolders).some((folder) => !isOutside(relative(folder, real)))) {
+      throw refuse("is among this server's own files.");
+    }
+    return target;
+  };
+
   const readUploadFile = async (filePath: string) => {
-    const fullPath = localPath(filePath);
+    const fullPath = await localPath(filePath, 'Nothing was uploaded.');
     const fileStats = await stat(fullPath).catch(() => undefined);
     if (!fileStats) {
       throw new DocmostError(`No file at ${fullPath}.`);
@@ -4062,7 +4170,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
     );
 
   const saveExport = async (endpoint: string, body: object, outputPath: string, overwrite: boolean) => {
-    const target = localPath(outputPath);
+    const target = await localPath(outputPath, 'Nothing was written.');
     const targetStats = await stat(target).catch(() => undefined);
     if (targetStats?.isFile() && !overwrite) {
       throw refuseExistingFile(target);
@@ -4075,7 +4183,8 @@ export const createDocmostClient = (config: DocmostConfig) => {
       if (fileName === undefined) {
         throw new DocmostError(`Docmost ${endpoint} sent no file name; pass a file path as outputPath.`);
       }
-      filePath = join(target, fileName);
+      // Docmost names the file after the page, so the name is checked like a path the caller gave.
+      filePath = await localPath(join(target, fileName), 'Nothing was written.');
     }
     await mkdir(dirname(filePath), { recursive: true });
     try {
@@ -4130,7 +4239,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
       throw new DocmostError(`Refused: nothing at ${fullPath}. Nothing was created.`);
     }
     if (pathStats.isDirectory()) {
-      const entries = await readFolderEntries(fullPath, basename(fullPath));
+      const entries = await readFolderEntries(fullPath, basename(fullPath), { bytes: MAX_IMPORT_BYTES });
       if (!entries.some((entry) => PAGE_IMPORT_TYPES.has(extname(entry.name).toLowerCase()))) {
         throw new DocmostError(`Refused: ${fullPath} holds no .md or .html files. Nothing was created.`);
       }
@@ -4145,6 +4254,11 @@ export const createDocmostClient = (config: DocmostConfig) => {
     if (!pathStats.isFile() || (extension !== '.zip' && !PAGE_IMPORT_TYPES.has(extension))) {
       throw new DocmostError(
         `Refused: import_pages takes a .md, .html or .zip file or a folder, not ${fullPath}. Nothing was created.`,
+      );
+    }
+    if (pathStats.size > MAX_IMPORT_BYTES) {
+      throw new DocmostError(
+        `Refused: ${fullPath} is ${(pathStats.size / 1024 / 1024).toFixed(1)} MB; an import is limited to 200 MB. Nothing was created.`,
       );
     }
     if (extension !== '.zip' && pathStats.size > MAX_PAGE_IMPORT_BYTES) {
@@ -4181,7 +4295,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
   };
 
   const importFiles = async (input: ImportFilesInput) => {
-    const source = await readImportSource(localPath(input.path));
+    const source = await readImportSource(await localPath(input.path, 'Nothing was created.'));
     const parentPage = input.parentPageId === undefined ? undefined : await getPage(input.parentPageId);
     if (parentPage && input.spaceId && input.spaceId !== parentPage.spaceId) {
       throw new DocmostError(
