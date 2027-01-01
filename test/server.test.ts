@@ -57,7 +57,7 @@ test('lists the 27 tools with their annotations and sends the instructions', asy
     upload_attachment: { ...write, destructiveHint: false },
     list_attachments: readOnly,
     delete_attachment: { ...write, destructiveHint: true },
-    export_pages: { ...write, destructiveHint: false },
+    export_pages: { ...write, destructiveHint: true },
     import_pages: { ...write, destructiveHint: false },
   });
   assert.match(server.client.getInstructions() ?? '', /Read a page with get_page before changing it/);
@@ -129,7 +129,7 @@ test('read-only mode lists only the tools that leave Docmost unchanged, and reje
 
 test('serves the same tools over Streamable HTTP with --http, behind the bearer token', async (t) => {
   const { docmost, server } = await startHarness(t, []);
-  const token = 'test-token';
+  const token = 'test-token-0123456789';
   const url = await runHttpServer(t, docmost.url, ['--http', '--port', '0'], { DOCMOST_MCP_TOKEN: token }).listening();
   assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
 
@@ -148,7 +148,7 @@ test('serves the same tools over Streamable HTTP with --http, behind the bearer 
 
 test('accepts uploads past the transport default of 4 MiB over Streamable HTTP and refuses content over 50 MB', async (t) => {
   const { docmost } = await startHarness(t, [makePage({ id: 'p1' })]);
-  const token = 'test-token';
+  const token = 'test-token-0123456789';
   const url = await runHttpServer(t, docmost.url, ['--http', '--port', '0'], { DOCMOST_MCP_TOKEN: token }).listening();
   const httpClient = await connectHttpClient(t, url, token);
   const bytes = Buffer.alloc(5 * 1024 * 1024, 7);
@@ -167,11 +167,4 @@ test('accepts uploads past the transport default of 4 MiB over Streamable HTTP a
   assert.equal(large.isError, true);
   assert.match(JSON.stringify(large.content), /large\.bin is 50\.0 MB; uploads are limited to 50 MB\./);
   assert.equal(docmost.uploads().length, 1);
-});
-
-test('refuses to bind beyond loopback without DOCMOST_MCP_TOKEN', async (t) => {
-  const { exited } = runHttpServer(t, 'http://127.0.0.1:9', ['--http', '--port', '0', '--host', '0.0.0.0']);
-  const { code, stderr } = await exited;
-  assert.notEqual(code, 0);
-  assert.match(stderr, /Set DOCMOST_MCP_TOKEN to serve on 0\.0\.0\.0/);
 });

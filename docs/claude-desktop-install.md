@@ -9,7 +9,7 @@ The extension runs the same server as the npm package. To set it up by hand inst
 Either build it or download a built one:
 
 - **Build it:** clone this repository and run `./scripts/build-mcpb.sh`. It needs Node.js 22.18 or newer and bash (Git Bash on Windows), and writes `dist/docmost-mcp.mcpb`.
-- **Download it:** on GitHub, open the repository's **Actions** tab, pick the latest successful run of the **Desktop extension** workflow and download its `docmost-mcp-mcpb` artifact. You need to be signed in to GitHub. Unzip the download to get `docmost-mcp.mcpb`.
+- **Download it:** on GitHub, open the repository's [Releases](https://github.com/punyamsingh/docmost-mcp/releases) and download `docmost-mcp.mcpb` from the latest release. Take the file only from a release: a build attached to a pull request has not been reviewed.
 
 ## Install
 
@@ -17,13 +17,14 @@ Either build it or download a built one:
 2. Click **Install**.
 3. Fill in the **Docmost URL** (the address you open Docmost at, such as `https://docs.example.com`), your Docmost **email** and your **password**. The password is stored in your computer's keychain.
 4. Leave **Read-only for Docmost** on unless you want Claude to edit pages.
-5. Start a new chat and ask: "List the Docmost spaces."
+5. Leave **Files folder** as it is, or pick the one folder Claude may export pages to and read uploads and imports from.
+6. Start a new chat and ask: "List the Docmost spaces."
 
 ## Read-only
 
 With **Read-only for Docmost** on, Claude gets only the tools that leave Docmost unchanged: reading, searching, listing and exporting. It cannot create, edit, move or delete anything in Docmost.
 
-Exports are the one thing that still writes: `export_pages` saves a page or a space as a file on your computer, at a path Claude chooses, and replaces an existing file only when asked to overwrite it.
+Exports are the one thing that still writes: `export_pages` saves a page or a space as a file in the **Files folder**, and replaces an existing file there only when asked to overwrite it. It cannot write anywhere else on your computer.
 
 To turn editing on or off: Claude Desktop → Settings → Extensions → Docmost (self-hosted) → **Read-only for Docmost**.
 

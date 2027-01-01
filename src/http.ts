@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { createServer as createHttpServer, type IncomingMessage } from 'node:http';
+import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { isLoopbackHost, type HttpConfig } from './config.js';
@@ -8,16 +8,26 @@ const MAX_REQUEST_BODY_BYTES = 72 * 1024 * 1024;
 
 const digest = (value: string) => createHash('sha256').update(value).digest();
 
-const isAuthorized = (request: IncomingMessage, token: string | undefined) =>
-  token === undefined || timingSafeEqual(digest(request.headers.authorization ?? ''), digest(`Bearer ${token}`));
+const isAuthorized = (request: IncomingMessage, token: string) =>
+  timingSafeEqual(digest(request.headers.authorization ?? ''), digest(`Bearer ${token}`));
+
+// A browser names the page that sent a request in Origin. Only a page served from this server's own address may call.
+const isForeignOrigin = (request: IncomingMessage) => {
+  const origin = request.headers.origin;
+  return origin !== undefined && (!URL.canParse(origin) || new URL(origin).host !== request.headers.host);
+};
 
 export const startHttpServer = async (createServer: () => McpServer, config: HttpConfig) => {
   let allowedHosts: string[] = [];
 
-  // eslint-disable-next-line @typescript-eslint/no-misused-promises -- every await is inside try/catch
-  const httpServer = createHttpServer(async (request, response) => {
-    if (new URL(request.url ?? '/', 'http://localhost').pathname !== '/mcp') {
+  const handle = async (request: IncomingMessage, response: ServerResponse) => {
+    // The caller picks the request target, and parsing it as a URL can throw, so the path is compared as text.
+    if ((request.url ?? '').split('?', 1)[0] !== '/mcp') {
       response.writeHead(404).end();
+      return;
+    }
+    if (isForeignOrigin(request)) {
+      response.writeHead(403).end();
       return;
     }
     if (!isAuthorized(request, config.token)) {
@@ -40,15 +50,19 @@ export const startHttpServer = async (createServer: () => McpServer, config: Htt
       void transport.close();
       void server.close();
     });
-    try {
-      await server.connect(transport);
-      await transport.handleRequest(request, response);
-    } catch (error) {
+    await server.connect(transport);
+    await transport.handleRequest(request, response);
+  };
+
+  const httpServer = createHttpServer((request, response) => {
+    // No request may end the process: whatever goes wrong while answering one is logged and answered with 500.
+    handle(request, response).catch((error: unknown) => {
       console.error(error);
       if (!response.headersSent) {
-        response.writeHead(500).end();
+        response.writeHead(500);
       }
-    }
+      response.end();
+    });
   });
 
   await new Promise<void>((resolve, reject) => {

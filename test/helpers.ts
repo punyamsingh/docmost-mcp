@@ -40,6 +40,8 @@ export const startServer = async (
         DOCMOST_EMAIL: EMAIL,
         DOCMOST_PASSWORD: options.password ?? PASSWORD,
         XDG_CACHE_HOME: cacheHome,
+        // The file tools work in one folder; the tests keep their files in the system's temporary folder.
+        DOCMOST_FILES_DIR: tmpdir(),
         ...(options.collabUrl ? { DOCMOST_COLLAB_URL: options.collabUrl } : {}),
         ...options.env,
       },
