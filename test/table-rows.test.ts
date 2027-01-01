@@ -228,6 +228,24 @@ test('the saved page is read again after the live attempt, so a save made meanwh
   assert.deepEqual(saved()?.content?.at(-1), paragraph(text('Saved meanwhile.')));
 });
 
+test('a save made during the live attempt is refused when expectedUpdatedAt is passed', async (t) => {
+  const { docmost, add } = await harness(t, 'saved');
+  const before = docmost.page('p1')?.updatedAt;
+  const earlierTable = table(row(cell('tableHeader', text('Other')), cell('tableHeader', text('Table'))));
+  docmost.onRequest((request) => {
+    const stored = docmost.page('p1');
+    if (request.endpoint === '/auth/collab-token' && stored?.json) {
+      stored.json = doc(earlierTable, ...(stored.json.content ?? []));
+      stored.updatedAt = '2026-11-25T10:05:00.000Z';
+    }
+  });
+  const result = await add({ rows: [['x', 'y']], table: 1, expectedUpdatedAt: before });
+  assert.equal(result.isError, true, result.text);
+  assert.match(result.text, /^Page changed at 2026-11-25T10:05:00\.000Z/);
+  assert.equal(docmost.writes().length, 0);
+  assert.deepEqual(docmost.page('p1')?.json, doc(earlierTable, ...(contactLog().content ?? [])));
+});
+
 test('an update Docmost accepts without saving is reported as an error', async (t) => {
   const { docmost, add, saved } = await harness(t, 'saved');
   docmost.dropContentUpdates();

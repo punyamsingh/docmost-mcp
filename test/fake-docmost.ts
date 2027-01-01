@@ -1733,6 +1733,9 @@ export const startFakeDocmost = async (
     failEndpoint: (endpoint: string, status: number, message: string) => {
       failingEndpoints.set(endpoint, { status, message });
     },
+    restoreEndpoint: (endpoint: string) => {
+      failingEndpoints.delete(endpoint);
+    },
     setImportMode: (mode: ImportMode) => {
       importMode = mode;
     },

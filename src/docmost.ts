@@ -2504,7 +2504,16 @@ export const createDocmostClient = (config: DocmostConfig) => {
 
   let accountId: Promise<string> | undefined;
   const currentAccountId = (): Promise<string> => {
-    accountId ??= getCurrentUser().then((current) => current.user.id);
+    if (accountId === undefined) {
+      const lookup = getCurrentUser().then((current) => current.user.id);
+      accountId = lookup;
+      // A failed lookup is not kept, so the next mention asks Docmost again.
+      lookup.catch(() => {
+        if (accountId === lookup) {
+          accountId = undefined;
+        }
+      });
+    }
     return accountId;
   };
 
@@ -2848,8 +2857,12 @@ export const createDocmostClient = (config: DocmostConfig) => {
     const live = 'live' in attempt ? attempt.live : undefined;
     try {
       // Opening the live document can take seconds, so the saved page is read again just before it is rewritten.
-      const document = live?.document ??
-        (await post('/pages/info', { pageId: editorPage.id }, editorPageSchema)).content ?? { type: 'doc' };
+      const savedPage =
+        live === undefined ? await post('/pages/info', { pageId: editorPage.id }, editorPageSchema) : undefined;
+      if (savedPage !== undefined) {
+        refuseStaleWrite(savedPage, input.expectedUpdatedAt, expectedTime);
+      }
+      const document = live?.document ?? savedPage?.content ?? { type: 'doc' };
       const plan = planTableRows(document, input, mentions);
       const result = { table: plan.tableNumber, rowsAdded: plan.rows.length, columns: plan.columns };
       const { content: _content, ...pageFields } = editorPage;
