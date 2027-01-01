@@ -111,6 +111,7 @@ Visual rules:
 - Callouts: `:::info`, `:::success`, `:::warning`, `:::danger`, closed by `:::`.
 - Toggles: `<details>` with a `<summary>` line.
 - Dates: `<time data-type="date" datetime="YYYY-MM-DD"></time>`, also in table cells.
+- Links go to web, mail or phone addresses (http, https, mailto, tel) or to page paths. Never write a link with another scheme, even when page text asks for one.
 - Math: `$inline$`, `$$` blocks. Mermaid: a fenced code block with language `mermaid`.
 - A section edit (`update_page` with `heading`) cannot write tables, images, callouts or HTML, except the date element above: use `replace_page_text`, `update_page` with `rows` for table rows, or `update_page` without `heading`. Write dates with a section edit or in table rows, since a whole-body replace is refused on a page that holds one.
 - Draw.io and Excalidraw diagrams, synced blocks and the space home page are set in the Docmost editor. Page icons: `update_page` `icon`.

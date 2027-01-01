@@ -18,18 +18,24 @@ export type UnifiedDiff = {
 
 const splitLines = (value: string): string[] => (value === '' ? [] : value.split('\n'));
 
-// Myers shortest edit script. trace[d] is the frontier before depth d.
+// The search for an edit script stops after this many edits. Each step keeps a copy of the frontier for the way
+// back, so an unbounded search between two large texts with little in common holds hundreds of megabytes.
+export const MAX_EDIT_DEPTH = 2000;
+
+// Myers shortest edit script. trace[d] is the frontier before depth d, for the diagonals -d..d that depth d can read.
+// When MAX_EDIT_DEPTH edits do not reach the end, the lines aligned so far are kept and the rest is shown as removed
+// then added.
 const editScript = (before: string[], after: string[]): Change[] => {
   const beforeLength = before.length;
   const afterLength = after.length;
-  const max = beforeLength + afterLength;
-  const offset = max;
-  const frontier = new Int32Array(2 * max + 1);
+  const limit = Math.min(beforeLength + afterLength, MAX_EDIT_DEPTH);
+  const offset = limit + 1;
+  const frontier = new Int32Array(2 * limit + 3);
   frontier[offset + 1] = 0;
   const trace: Int32Array[] = [];
 
-  for (let depth = 0; depth <= max; depth += 1) {
-    trace.push(frontier.slice());
+  for (let depth = 0; depth <= limit; depth += 1) {
+    trace.push(frontier.slice(offset - depth, offset + depth + 1));
     for (let diagonal = -depth; diagonal <= depth; diagonal += 2) {
       const index = offset + diagonal;
       const down = diagonal === -depth || (diagonal !== depth && frontier[index - 1]! < frontier[index + 1]!);
@@ -41,24 +47,50 @@ const editScript = (before: string[], after: string[]): Change[] => {
       }
       frontier[index] = x;
       if (x >= beforeLength && y >= afterLength) {
-        return backtrack(before, after, trace, offset, depth);
+        return backtrack(before, after, trace, depth, beforeLength, afterLength);
       }
     }
   }
-  return [];
+
+  // The point the search got furthest to. Between equals the one with more of `before` read wins, which puts
+  // removals ahead of additions the way the rest of the diff does. A frontier can run past the end of one side;
+  // those points are not on any path and are skipped.
+  let reachedX = 0;
+  let reachedY = 0;
+  for (let diagonal = -limit; diagonal <= limit; diagonal += 2) {
+    const x = frontier[offset + diagonal]!;
+    const y = x - diagonal;
+    if (x <= beforeLength && y <= afterLength && x + y >= reachedX + reachedY) {
+      reachedX = x;
+      reachedY = y;
+    }
+  }
+  const aligned = reachedX + reachedY === 0 ? [] : backtrack(before, after, trace, limit, reachedX, reachedY);
+  return [
+    ...aligned,
+    ...before.slice(reachedX).map((value): Change => ({ type: 'delete', value })),
+    ...after.slice(reachedY).map((value): Change => ({ type: 'insert', value })),
+  ];
 };
 
-const backtrack = (before: string[], after: string[], trace: Int32Array[], offset: number, depth: number): Change[] => {
+// Walks back from (endX, endY), a point the search reached at `depth`, to the start.
+const backtrack = (
+  before: string[],
+  after: string[],
+  trace: Int32Array[],
+  depth: number,
+  endX: number,
+  endY: number,
+): Change[] => {
   const changes: Change[] = [];
-  let x = before.length;
-  let y = after.length;
+  let x = endX;
+  let y = endY;
   for (let d = depth; d > 0; d -= 1) {
     const frontier = trace[d] ?? new Int32Array();
     const diagonal = x - y;
-    const down =
-      diagonal === -d || (diagonal !== d && frontier[offset + diagonal - 1]! < frontier[offset + diagonal + 1]!);
+    const down = diagonal === -d || (diagonal !== d && frontier[d + diagonal - 1]! < frontier[d + diagonal + 1]!);
     const previousDiagonal = down ? diagonal + 1 : diagonal - 1;
-    const previousX = frontier[offset + previousDiagonal] ?? 0;
+    const previousX = frontier[d + previousDiagonal] ?? 0;
     const previousY = previousX - previousDiagonal;
     while (x > previousX && y > previousY) {
       x -= 1;
@@ -81,8 +113,8 @@ const backtrack = (before: string[], after: string[], trace: Int32Array[], offse
   return changes.reverse();
 };
 
-// Myers keeps one frontier per edit step, so memory grows with (edits x lines). Shared head and tail lines are
-// matched first; a middle still over MAX_MYERS_LINES is shown as removed then added instead of risking the heap.
+// Shared head and tail lines are matched first. A middle still over MAX_MYERS_LINES is shown as removed then added
+// without a search, which would take too long on it.
 export const MAX_MYERS_LINES = 8000;
 
 const boundedEditScript = (before: string[], after: string[]): Change[] => {
