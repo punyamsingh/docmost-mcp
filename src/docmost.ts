@@ -1,4 +1,4 @@
-import { randomInt, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, resolve } from 'node:path';
@@ -14,6 +14,8 @@ import {
   type LiveDocument,
 } from './collab.js';
 import type { DocmostConfig } from './config.js';
+import { unifiedDiff } from './diff.js';
+import { positionBetween } from './position.js';
 
 export const MAX_LIST_ITEMS = 1000;
 const PAGE_SIZE = 100;
@@ -52,6 +54,20 @@ export const spaceSchema = z.object({
   name: z.string(),
   slug: z.string(),
   description: z.string().nullish(),
+});
+
+const spaceInfoSchema = spaceSchema.extend({
+  visibility: z.string().nullish(),
+  memberCount: z.number().nullish(),
+  membership: z.object({ role: z.string().nullish() }).nullish(),
+  homePage: z
+    .object({
+      id: z.string(),
+      slugId: z.string(),
+      title: z.string().nullish(),
+      icon: z.string().nullish(),
+    })
+    .nullish(),
 });
 
 const treePageSchema = z.object({
@@ -200,6 +216,68 @@ const linkedPageSchema = z.object({
 });
 
 const labelSchema = z.object({ id: z.string(), name: z.string() });
+
+const notificationSchema = z.looseObject({
+  id: z.string(),
+  type: z.string(),
+  createdAt: z.string(),
+  readAt: z.string().nullish(),
+  actor: memberSchema.nullish(),
+  page: z
+    .object({
+      id: z.string(),
+      title: z.string().nullish(),
+      slugId: z.string().nullish(),
+    })
+    .nullish(),
+  space: z
+    .object({
+      id: z.string(),
+      name: z.string().nullish(),
+      slug: z.string().nullish(),
+    })
+    .nullish(),
+});
+
+const favoriteSchema = z.object({
+  id: z.string(),
+  type: z.string(),
+  pageId: z.string().nullish(),
+  spaceId: z.string().nullish(),
+  templateId: z.string().nullish(),
+  page: z
+    .object({
+      id: z.string(),
+      slugId: z.string().nullish(),
+      title: z.string().nullish(),
+      spaceId: z.string().nullish(),
+    })
+    .nullish(),
+  space: z
+    .object({
+      id: z.string(),
+      name: z.string().nullish(),
+      slug: z.string().nullish(),
+    })
+    .nullish(),
+  template: z
+    .object({
+      id: z.string(),
+      title: z.string().nullish(),
+      spaceId: z.string().nullish(),
+    })
+    .nullish(),
+});
+
+const watchedSpaceIdsSchema = z.object({
+  items: z.array(z.string()),
+  meta: z
+    .object({
+      hasNextPage: z.boolean(),
+      nextCursor: z.string().nullish(),
+    })
+    .nullish(),
+});
 
 const suggestSchema = z.looseObject({ users: z.array(memberSchema).optional() });
 
@@ -370,13 +448,48 @@ const MARKDOWN_SAFE_NODES = new Set([
 
 const MARKDOWN_SAFE_MARKS = new Set(['bold', 'italic', 'strike', 'code', 'link']);
 
+const mentionLabel = (node: EditorNode): string => (typeof node.attrs?.label === 'string' ? node.attrs.label : '');
+
+const bracketSafeLabel = (label: string): boolean =>
+  label !== '' && !label.includes('[') && !label.includes(']') && !label.includes('\n') && !label.includes('\r');
+
+// A user mention with an id and a label that fits @[Full Name] survives a Markdown rewrite.
+const isCarriedUserMention = (node: EditorNode): boolean =>
+  node.type === 'mention' &&
+  node.attrs?.entityType === 'user' &&
+  typeof node.attrs.entityId === 'string' &&
+  node.attrs.entityId !== '' &&
+  bracketSafeLabel(mentionLabel(node));
+
+const renderedUserMention = (node: EditorNode): string | undefined => {
+  if (node.type !== 'mention' || node.attrs?.entityType !== 'user') {
+    return undefined;
+  }
+  const label = mentionLabel(node);
+  return bracketSafeLabel(label) ? `@[${label}]` : undefined;
+};
+
+const carriedMentionLabels = (node: EditorNode): string[] => {
+  if (node.type === 'codeBlock') {
+    return [];
+  }
+  const rendered = renderedUserMention(node);
+  return rendered !== undefined && isCarriedUserMention(node)
+    ? [mentionLabel(node)]
+    : (node.content ?? []).flatMap(carriedMentionLabels);
+};
+
 const isMergedCell = (node: EditorNode): boolean =>
   [node.attrs?.colspan, node.attrs?.rowspan].some((span) => typeof span === 'number' && span > 1);
 
 export const findMarkdownLossyContent = (root: EditorNode): string[] => {
   const lossyContent = new Set<string>();
   const visit = (node: EditorNode) => {
-    if (!MARKDOWN_SAFE_NODES.has(node.type)) {
+    if (node.type === 'mention') {
+      if (!isCarriedUserMention(node)) {
+        lossyContent.add('mention');
+      }
+    } else if (!MARKDOWN_SAFE_NODES.has(node.type)) {
       lossyContent.add(node.type);
     }
     if (isMergedCell(node)) {
@@ -614,8 +727,164 @@ export const editInPlace = (
 
 const MENTION_PATTERN = /@\[([^\]\n]+)\]/g;
 const MENTION_SEARCH_LIMIT = 100;
+const MENTION_SENTINEL_START = '\uE000';
+const MENTION_SENTINEL_END = '\uE001';
+
+type Member = { id: string; name: string };
+
+type MentionContext = { members: Map<string, Member>; creatorId?: string };
 
 const normalizeName = (name: string): string => name.trim().replace(/\s+/g, ' ').toLowerCase();
+
+const mentionNode = (member: Member, creatorId?: string): EditorNode => ({
+  type: 'mention',
+  attrs: {
+    id: randomUUID(),
+    label: member.name,
+    entityType: 'user',
+    entityId: member.id,
+    ...(creatorId === undefined ? {} : { creatorId }),
+  },
+});
+
+const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const mapMarkdownLines = (markdown: string, mapLine: (line: string, fenced: boolean) => string): string => {
+  const lines = markdown.replaceAll('\r\n', '\n').split('\n');
+  let fence: string | undefined;
+  return lines
+    .map((line) => {
+      if (fence !== undefined) {
+        const closing = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line)?.[1];
+        const mapped = mapLine(line, true);
+        if (closing !== undefined && closing[0] === fence[0] && closing.length >= fence.length) {
+          fence = undefined;
+        }
+        return mapped;
+      }
+      const opening = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+      if (opening !== undefined && /^ {0,3}(`{3,}|~{3,})[ \t]*([^`\s]*)[^`]*$/.test(line)) {
+        fence = opening;
+        return mapLine(line, true);
+      }
+      return mapLine(line, false);
+    })
+    .join('\n');
+};
+
+const maskInlineCode = (line: string): string => line.replace(/`+[^`]*`+/g, (span) => span.replaceAll('@[', '  '));
+
+// Code is not a mention, so a name written inside it is not looked up and is not turned into one.
+const mentionableText = (markdown: string): string =>
+  mapMarkdownLines(markdown, (line, fenced) => (fenced ? line.replaceAll('@[', '  ') : maskInlineCode(line)));
+
+const replaceProseMentions = (line: string, replace: (name: string) => string | undefined): string => {
+  const parts = line.split(/(`+[^`]*`+)/);
+  return parts
+    .map((part, index) => {
+      if (index % 2 === 1) {
+        return part;
+      }
+      return part.replace(/@\[([^\]\n]+)\]/g, (raw, name: string) => replace(name) ?? raw);
+    })
+    .join('');
+};
+
+const sentinelMarkdown = (markdown: string, members: Map<string, Member>): string =>
+  mapMarkdownLines(markdown, (line, fenced) =>
+    fenced
+      ? line
+      : replaceProseMentions(line, (name) => {
+          const member = members.get(normalizeName(name));
+          return member === undefined
+            ? undefined
+            : `${MENTION_SENTINEL_START}${normalizeName(name)}${MENTION_SENTINEL_END}`;
+        }),
+  );
+
+const applyMentionSyntax = (markdown: string, labels: string[]): string => {
+  const pending = [...labels];
+  return mapMarkdownLines(markdown, (line, fenced) => {
+    if (fenced || pending.length === 0) {
+      return line;
+    }
+    const parts = line.split(/(`+[^`]*`+)/);
+    return parts
+      .map((part, index) => {
+        if (index % 2 === 1 || pending.length === 0) {
+          return part;
+        }
+        let text = part;
+        let cursor = 0;
+        while (pending.length > 0) {
+          const label = pending[0] ?? '';
+          const pattern = new RegExp(`(?<![\\w@.])@${escapeRegExp(label)}(?![\\w@])`, 'g');
+          pattern.lastIndex = cursor;
+          const match = pattern.exec(text);
+          if (match === null) {
+            break;
+          }
+          const replacement = `@[${label}]`;
+          text = `${text.slice(0, match.index)}${replacement}${text.slice(match.index + match[0].length)}`;
+          cursor = match.index + replacement.length;
+          pending.shift();
+        }
+        return text;
+      })
+      .join('');
+  });
+};
+
+const spliceMentionText = (
+  node: EditorNode,
+  members: Map<string, Member>,
+  creatorId: string | undefined,
+): EditorNode[] => {
+  const value = node.text ?? '';
+  if (!value.includes(MENTION_SENTINEL_START)) {
+    return [node];
+  }
+  const nodes: EditorNode[] = [];
+  let consumed = 0;
+  let start = value.indexOf(MENTION_SENTINEL_START);
+  while (start !== -1) {
+    const end = value.indexOf(MENTION_SENTINEL_END, start + 1);
+    if (end === -1) {
+      break;
+    }
+    const member = members.get(value.slice(start + 1, end));
+    if (member !== undefined) {
+      if (start > consumed) {
+        nodes.push({ ...node, text: value.slice(consumed, start) });
+      }
+      nodes.push(mentionNode(member, creatorId));
+      consumed = end + 1;
+    }
+    start = value.indexOf(MENTION_SENTINEL_START, end + 1);
+  }
+  if (consumed === 0) {
+    return [node];
+  }
+  if (consumed < value.length) {
+    nodes.push({ ...node, text: value.slice(consumed) });
+  }
+  return nodes.filter((child) => child.type !== 'text' || (child.text ?? '') !== '');
+};
+
+const spliceMentions = (node: EditorNode, members: Map<string, Member>, creatorId: string | undefined): EditorNode => {
+  if (node.type === 'codeBlock' || node.content === undefined) {
+    return node;
+  }
+  const content = node.content.flatMap((child) => {
+    const coded = (child.marks ?? []).some((mark) => mark.type === 'code');
+    if (child.type === 'text' && !coded) {
+      return spliceMentionText(child, members, creatorId);
+    }
+    return [spliceMentions(child, members, creatorId)];
+  });
+  const { content: _content, ...rest } = node;
+  return { ...rest, ...(content.length > 0 ? { content } : {}) };
+};
 
 const parseCommentContent = (content: unknown): EditorNode | undefined => {
   let value = content;
@@ -670,11 +939,82 @@ const stringAttr = (node: EditorNode, name: string): string => {
   return typeof value === 'string' ? value : '';
 };
 
-const inlineMarkdown = (nodes: EditorNode[]): string =>
+type RenderContext = { footnoteNumbers: Map<string, string> };
+
+const footnoteNumbersIn = (root: EditorNode): Map<string, string> => {
+  const numbers = new Map<string, string>();
+  let next = 1;
+  const visit = (node: EditorNode) => {
+    if (node.type === 'footnoteReference') {
+      const id = stringAttr(node, 'data-id');
+      const explicit = stringAttr(node, 'referenceNumber');
+      const number = explicit === '' ? String(next) : explicit;
+      if (id !== '' && !numbers.has(id)) {
+        numbers.set(id, number);
+      }
+      const parsed = Number(number);
+      if (Number.isInteger(parsed) && parsed >= next) {
+        next = parsed + 1;
+      } else if (explicit === '') {
+        next += 1;
+      }
+    }
+    node.content?.forEach(visit);
+  };
+  visit(root);
+  return numbers;
+};
+
+const footnoteLabel = (node: EditorNode, context: RenderContext): string => {
+  const linked = context.footnoteNumbers.get(stringAttr(node, 'data-id'));
+  if (linked !== undefined) {
+    return linked;
+  }
+  const id = stringAttr(node, 'id').replace(/^fn:/, '');
+  return id === '' ? '?' : id;
+};
+
+const linkPreviewMarkdown = (node: EditorNode): string => {
+  const url = stringAttr(node, 'url');
+  const title = stringAttr(node, 'title');
+  const label = escapeLinkText(title === '' ? url : title);
+  if (url === '' && label === '') {
+    return '';
+  }
+  return url === '' ? label : `[${label}](${url})`;
+};
+
+const pageMentionMarkdown = (node: EditorNode): string => {
+  const rawLabel = mentionLabel(node);
+  const label = bracketSafeLabel(rawLabel) ? rawLabel : rawLabel.replace(/[[\]\\]/g, '') || 'page';
+  const slugId = stringAttr(node, 'slugId');
+  if (slugId === '') {
+    return label;
+  }
+  const anchorId = stringAttr(node, 'anchorId');
+  return `[${escapeLinkText(label)}](/p/${slugId}${anchorId === '' ? '' : `#${anchorId}`})`;
+};
+
+const inlineMarkdown = (nodes: EditorNode[], context: RenderContext): string =>
   nodes
     .map((node) => {
       if (node.type === 'hardBreak') {
         return '  \n';
+      }
+      if (node.type === 'footnoteReference') {
+        const number =
+          context.footnoteNumbers.get(stringAttr(node, 'data-id')) || stringAttr(node, 'referenceNumber') || '?';
+        return `[^${number}]`;
+      }
+      if (node.type === 'linkMention') {
+        return linkPreviewMarkdown(node);
+      }
+      const mention = renderedUserMention(node);
+      if (mention !== undefined) {
+        return mention;
+      }
+      if (node.type === 'mention' && node.attrs?.entityType === 'page') {
+        return pageMentionMarkdown(node);
       }
       if (node.type === 'mention') {
         return inlineText(node, true);
@@ -686,7 +1026,7 @@ const inlineMarkdown = (nodes: EditorNode[]): string =>
         return `<time data-type="date" datetime="${stringAttr(node, 'date')}"></time>`;
       }
       if (node.type !== 'text') {
-        return inlineMarkdown(node.content ?? []);
+        return inlineMarkdown(node.content ?? [], context);
       }
       const isCode = node.marks?.some((mark) => mark.type === 'code') ?? false;
       let value = isCode
@@ -714,14 +1054,14 @@ const indentLines = (text: string, indent: string, firstIndent = indent): string
     .map((line, index) => (line === '' ? line : `${index === 0 ? firstIndent : indent}${line}`))
     .join('\n');
 
-const listMarkdown = (list: EditorNode): string => {
+const listMarkdown = (list: EditorNode, context: RenderContext): string => {
   const start = typeof list.attrs?.start === 'number' ? list.attrs.start : 1;
   return (list.content ?? [])
     .map((item, index) => {
       const checkbox = item.type === 'taskItem' ? (item.attrs?.checked === true ? '[x] ' : '[ ] ') : '';
       const marker = list.type === 'orderedList' ? `${start + index}. ` : `- ${checkbox}`;
       const body = (item.content ?? [])
-        .map(blockMarkdown)
+        .map((block) => blockMarkdown(block, context))
         .filter((block) => block !== '')
         .join('\n');
       return indentLines(body, '  ', marker);
@@ -729,13 +1069,13 @@ const listMarkdown = (list: EditorNode): string => {
     .join('\n');
 };
 
-const tableMarkdown = (table: EditorNode): string => {
+const tableMarkdown = (table: EditorNode, context: RenderContext): string => {
   const rows = (table.content ?? []).map(
     (row) =>
       `| ${(row.content ?? [])
         .map((cell) =>
           (cell.content ?? [])
-            .map((block) => inlineMarkdown(block.content ?? []))
+            .map((block) => inlineMarkdown(block.content ?? [], context))
             .join(' ')
             .replaceAll('|', '\\|'),
         )
@@ -747,20 +1087,40 @@ const tableMarkdown = (table: EditorNode): string => {
   );
 };
 
-const blockMarkdown = (node: EditorNode): string => {
+const footnoteDefinition = (node: EditorNode, context: RenderContext): string => {
+  const body = blocksToMarkdown(node.content ?? [], context).trim();
+  const [first, ...rest] = body.split('\n');
+  const indented = [first ?? '', ...rest.map((line) => (line.trim() === '' ? line : `    ${line}`))].join('\n');
+  return `[^${footnoteLabel(node, context)}]: ${indented}`;
+};
+
+const tabMarkdown = (node: EditorNode, context: RenderContext): string => {
+  if (node.type !== 'tab') {
+    return blockMarkdown(node, context);
+  }
+  const label = node.content?.find((child) => child.type === 'tabLabel');
+  const panel = node.content?.find((child) => child.type === 'tabPanel');
+  const heading = `#### ${inlineMarkdown(label?.content ?? [], context)
+    .replace(/\s+/g, ' ')
+    .trim()}`;
+  const body = blocksToMarkdown(panel?.content ?? [], context);
+  return body === '' ? heading : `${heading}\n\n${body}`;
+};
+
+const blockMarkdown = (node: EditorNode, context: RenderContext): string => {
   const children = node.content ?? [];
   if (node.type === 'paragraph') {
-    return inlineMarkdown(children);
+    return inlineMarkdown(children, context);
   }
   if (node.type === 'heading') {
     const level = typeof node.attrs?.level === 'number' ? node.attrs.level : 1;
-    return `${'#'.repeat(level)} ${inlineMarkdown(children)}`;
+    return `${'#'.repeat(level)} ${inlineMarkdown(children, context)}`;
   }
   if (node.type === 'bulletList' || node.type === 'orderedList' || node.type === 'taskList') {
-    return listMarkdown(node);
+    return listMarkdown(node, context);
   }
   if (node.type === 'blockquote') {
-    return blocksToMarkdown(children)
+    return blocksToMarkdown(children, context)
       .split('\n')
       .map((line) => (line === '' ? '>' : `> ${line}`))
       .join('\n');
@@ -776,10 +1136,10 @@ const blockMarkdown = (node: EditorNode): string => {
     return src === '' ? '' : `![${stringAttr(node, 'alt')}](${src})`;
   }
   if (node.type === 'table') {
-    return tableMarkdown(node);
+    return tableMarkdown(node, context);
   }
   if (node.type === 'callout') {
-    return `:::${stringAttr(node, 'type') || 'info'}\n${blocksToMarkdown(children)}\n:::`;
+    return `:::${stringAttr(node, 'type') || 'info'}\n${blocksToMarkdown(children, context)}\n:::`;
   }
   if (node.type === 'mathBlock') {
     return `$$\n${stringAttr(node, 'text')}\n$$`;
@@ -787,25 +1147,62 @@ const blockMarkdown = (node: EditorNode): string => {
   if (node.type === 'details') {
     const summary = children.find((child) => child.type === 'detailsSummary');
     const body = children.filter((child) => child.type !== 'detailsSummary');
-    return `<details markdown="1">\n<summary>${inlineMarkdown(summary?.content ?? [])}</summary>\n\n${blocksToMarkdown(body)}\n\n</details>`;
+    return `<details markdown="1">\n<summary>${inlineMarkdown(summary?.content ?? [], context)}</summary>\n\n${blocksToMarkdown(body, context)}\n\n</details>`;
+  }
+  if (node.type === 'footnotes') {
+    return children
+      .map((child) => (child.type === 'footnote' ? footnoteDefinition(child, context) : blockMarkdown(child, context)))
+      .filter((block) => block !== '')
+      .join('\n');
+  }
+  if (node.type === 'tabs') {
+    return children
+      .map((child) => tabMarkdown(child, context))
+      .filter((block) => block !== '')
+      .join('\n\n');
+  }
+  if (node.type === 'transclusionSource') {
+    const id = stringAttr(node, 'id');
+    const body = blocksToMarkdown(children, context);
+    const marker = `<!-- synced-block${id === '' ? '' : ` ${id}`} -->`;
+    return body === '' ? marker : `${marker}\n\n${body}`;
+  }
+  if (node.type === 'transclusionReference') {
+    const sourcePageId = stringAttr(node, 'sourcePageId');
+    return sourcePageId === '' ? '[synced block]' : `[synced block from page ${sourcePageId}]`;
+  }
+  if (node.type === 'linkCard') {
+    return linkPreviewMarkdown(node);
+  }
+  if (node.type === 'itemsByLabel') {
+    const heading = stringAttr(node, 'heading').trim();
+    return heading === '' ? 'Pages by label' : heading;
+  }
+  if (node.type === 'recentlyUpdated') {
+    return '[recently updated pages]';
   }
   if (children.length === 0) {
     const src = stringAttr(node, 'src');
     return src === '' ? '' : `[${src}](${src})`;
   }
-  return children.some((child) => child.type === 'text') ? inlineMarkdown(children) : blocksToMarkdown(children);
+  return children.some((child) => child.type === 'text')
+    ? inlineMarkdown(children, context)
+    : blocksToMarkdown(children, context);
 };
 
-const blocksToMarkdown = (nodes: EditorNode[]): string =>
+const blocksToMarkdown = (nodes: EditorNode[], context: RenderContext): string =>
   nodes
-    .map(blockMarkdown)
+    .map((node) => blockMarkdown(node, context))
     .filter((block) => block !== '')
     .join('\n\n');
 
-export const editorToMarkdown = (document: EditorNode): string => blocksToMarkdown(document.content ?? []);
+export const editorToMarkdown = (document: EditorNode): string =>
+  blocksToMarkdown(document.content ?? [], { footnoteNumbers: footnoteNumbersIn(document) });
+
+class UnsupportedMarkdownError extends Error {}
 
 const unsupportedMarkdown = (construct: string) =>
-  new Error(
+  new UnsupportedMarkdownError(
     `Refused: a section edit can't write ${construct}; use replace_page_text, or update_page without heading, for that content. Nothing changed.`,
   );
 
@@ -895,7 +1292,7 @@ const leadingDate = (text: string): { date: string; length: number } | undefined
   return match?.[1] !== undefined && isCalendarDate(match[1]) ? { date: match[1], length: match[0].length } : undefined;
 };
 
-const parseInline = (text: string, marks: EditorMark[] = []): EditorNode[] => {
+const parseInline = (text: string, marks: EditorMark[] = [], mentions?: MentionContext): EditorNode[] => {
   const nodes: EditorNode[] = [];
   let buffer = '';
   const flush = () => {
@@ -942,6 +1339,16 @@ const parseInline = (text: string, marks: EditorMark[] = []): EditorNode[] => {
       index += run.length;
       continue;
     }
+    if (character === '@' && next === '[' && mentions !== undefined) {
+      const labelEnd = closingBracket(text, index + 2);
+      const member = labelEnd === -1 ? undefined : mentions.members.get(normalizeName(text.slice(index + 2, labelEnd)));
+      if (member !== undefined && labelEnd !== -1) {
+        flush();
+        nodes.push(mentionNode(member, mentions.creatorId));
+        index = labelEnd + 1;
+        continue;
+      }
+    }
     if (character === '!' && next === '[') {
       throw unsupportedMarkdown('images');
     }
@@ -951,7 +1358,11 @@ const parseInline = (text: string, marks: EditorMark[] = []): EditorNode[] => {
       if (target?.[1] !== undefined) {
         flush();
         nodes.push(
-          ...parseInline(text.slice(index + 1, labelEnd), [...marks, { type: 'link', attrs: { href: target[1] } }]),
+          ...parseInline(
+            text.slice(index + 1, labelEnd),
+            [...marks, { type: 'link', attrs: { href: target[1] } }],
+            mentions,
+          ),
         );
         index = labelEnd + 1 + target[0].length;
         continue;
@@ -984,7 +1395,9 @@ const parseInline = (text: string, marks: EditorMark[] = []): EditorNode[] => {
       const close = closingDelimiter(text, delimiter, index + delimiter.length);
       if (close !== -1) {
         flush();
-        nodes.push(...parseInline(text.slice(index + delimiter.length, close), [...marks, { type: markType }]));
+        nodes.push(
+          ...parseInline(text.slice(index + delimiter.length, close), [...marks, { type: markType }], mentions),
+        );
         index = close + delimiter.length;
         continue;
       }
@@ -1004,8 +1417,13 @@ const parseInline = (text: string, marks: EditorMark[] = []): EditorNode[] => {
   }, []);
 };
 
-const textBlock = (type: string, text: string, attrs?: Record<string, unknown>): EditorNode => {
-  const content = parseInline(text.trim());
+const textBlock = (
+  type: string,
+  text: string,
+  attrs?: Record<string, unknown>,
+  mentions?: MentionContext,
+): EditorNode => {
+  const content = parseInline(text.trim(), [], mentions);
   return { type, ...(attrs ? { attrs } : {}), ...(content.length > 0 ? { content } : {}) };
 };
 
@@ -1036,7 +1454,7 @@ const refuseUnsupportedLine = (line: string, nextLine: string | undefined) => {
   }
 };
 
-const parseList = (lines: string[], start: number): [EditorNode, number] => {
+const parseList = (lines: string[], start: number, mentions?: MentionContext): [EditorNode, number] => {
   const first = LIST_LINE.exec(lines[start] ?? '');
   const indent = first?.[1]?.length ?? 0;
   const ordered = /\d/.test(first?.[2] ?? '');
@@ -1072,7 +1490,7 @@ const parseList = (lines: string[], start: number): [EditorNode, number] => {
     if (task !== null) {
       itemLines[0] = task[2] ?? '';
     }
-    const body = parseBlocks(itemLines);
+    const body = parseBlocks(itemLines, mentions);
     items.push({
       type: isTaskList ? 'taskItem' : 'listItem',
       ...(isTaskList ? { attrs: { checked: task?.[1] === 'x' || task?.[1] === 'X' } } : {}),
@@ -1090,7 +1508,7 @@ const parseList = (lines: string[], start: number): [EditorNode, number] => {
   ];
 };
 
-const parseBlocks = (lines: string[]): EditorNode[] => {
+const parseBlocks = (lines: string[], mentions?: MentionContext): EditorNode[] => {
   const blocks: EditorNode[] = [];
   let index = 0;
   while (index < lines.length) {
@@ -1124,7 +1542,7 @@ const parseBlocks = (lines: string[]): EditorNode[] => {
     }
     const heading = HEADING_LINE.exec(line);
     if (heading?.[1] !== undefined) {
-      blocks.push(textBlock('heading', heading[2] ?? '', { level: heading[1].length }));
+      blocks.push(textBlock('heading', heading[2] ?? '', { level: heading[1].length }, mentions));
       index += 1;
       continue;
     }
@@ -1139,11 +1557,11 @@ const parseBlocks = (lines: string[]): EditorNode[] => {
         quoted.push(QUOTE_LINE.exec(lines[index] ?? '')?.[1] ?? '');
         index += 1;
       }
-      blocks.push({ type: 'blockquote', content: parseBlocks(quoted) });
+      blocks.push({ type: 'blockquote', content: parseBlocks(quoted, mentions) });
       continue;
     }
     if (LIST_LINE.test(line)) {
-      const [list, nextIndex] = parseList(lines, index);
+      const [list, nextIndex] = parseList(lines, index, mentions);
       blocks.push(list);
       index = nextIndex;
       continue;
@@ -1155,7 +1573,7 @@ const parseBlocks = (lines: string[]): EditorNode[] => {
       paragraph.push((lines[index] ?? '').trimStart());
       index += 1;
     }
-    blocks.push(textBlock('paragraph', paragraph.join('\n')));
+    blocks.push(textBlock('paragraph', paragraph.join('\n'), undefined, mentions));
   }
   return blocks;
 };
@@ -1177,7 +1595,7 @@ export const findSectionBlocks = (document: EditorNode, heading: string) => {
           {
             block,
             level: headingLevel(block),
-            text: (block.content ?? []).map((child) => inlineText(child, true)).join(''),
+            text: (block.content ?? []).map((child) => renderedUserMention(child) ?? inlineText(child, true)).join(''),
           },
         ]
       : [],
@@ -1219,6 +1637,7 @@ const tablesIn = (document: EditorNode, heading: string | undefined): EditorNode
 export const planTableRows = (
   document: EditorNode,
   input: { rows: string[][]; table?: number; heading?: string; position?: 'start' | 'end' },
+  mentions?: MentionContext,
 ): TableRowsPlan => {
   const where = input.heading === undefined ? '' : ` under "${input.heading}"`;
   const tables = tablesIn(document, input.heading);
@@ -1244,8 +1663,9 @@ export const planTableRows = (
   if (headerRow === undefined || columns === 0) {
     throw new DocmostError(`Table ${tableNumber} has no columns. Nothing changed.`);
   }
+  const context: RenderContext = { footnoteNumbers: footnoteNumbersIn(document) };
   const columnNames = (headerRow.content ?? [])
-    .map((cell) => (cell.content ?? []).map((block) => inlineMarkdown(block.content ?? [])).join(' '))
+    .map((cell) => (cell.content ?? []).map((block) => inlineMarkdown(block.content ?? [], context)).join(' '))
     .join(', ');
   input.rows.forEach((cells, rowIndex) => {
     if (cells.length !== columns) {
@@ -1259,7 +1679,7 @@ export const planTableRows = (
     (cells): EditorNode => ({
       type: 'tableRow',
       content: cells.map((cell, columnIndex) => {
-        const content = parseInline(cell.replaceAll('\r\n', '\n').trim());
+        const content = parseInline(cell.replaceAll('\r\n', '\n').trim(), [], mentions);
         const colwidth = modelRow.content?.[columnIndex]?.attrs?.colwidth;
         return {
           type: 'tableCell',
@@ -1274,10 +1694,8 @@ export const planTableRows = (
   return { table, index, rows, tableNumber, columns };
 };
 
-export const markdownToBlocks = (markdown: string): EditorNode[] =>
-  parseBlocks(markdown.replaceAll('\r\n', '\n').split('\n'));
-
-type Member = { id: string; name: string };
+export const markdownToBlocks = (markdown: string, mentions?: MentionContext): EditorNode[] =>
+  parseBlocks(markdown.replaceAll('\r\n', '\n').split('\n'), mentions);
 
 const commentLine = (line: string, members: Map<string, Member>): EditorNode[] => {
   const nodes: EditorNode[] = [];
@@ -1290,10 +1708,7 @@ const commentLine = (line: string, members: Map<string, Member>): EditorNode[] =
     if (match.index > consumed) {
       nodes.push({ type: 'text', text: line.slice(consumed, match.index) });
     }
-    nodes.push({
-      type: 'mention',
-      attrs: { id: randomUUID(), label: member.name, entityType: 'user', entityId: member.id },
-    });
+    nodes.push(mentionNode(member));
     consumed = match.index + match[0].length;
   }
   if (consumed < line.length) {
@@ -1393,6 +1808,7 @@ export const findQuote = (document: EditorNode, quote: string): QuoteMatch => {
 
 export type DocmostSpace = z.infer<typeof spaceSchema>;
 export type DocmostTreePage = z.infer<typeof treePageSchema>;
+export type DocmostTreeNode = DocmostTreePage & { children?: DocmostTreeNode[] };
 export type DocmostSearchResult = z.infer<typeof searchResultSchema>;
 export type DocmostRevision = z.infer<typeof revisionSchema>;
 export type DocmostRecentPage = z.infer<typeof recentPageSchema>;
@@ -1401,7 +1817,12 @@ export type DocmostPage = Omit<z.infer<typeof pageSchema>, 'content'> & { markdo
 
 export type ContentOperation = 'replace' | 'append' | 'prepend';
 
-export type CreatePageInput = {
+export type PagePlacement = {
+  beforePageId?: string;
+  afterPageId?: string;
+};
+
+export type CreatePageInput = PagePlacement & {
   spaceId?: string;
   parentPageId?: string;
   title: string;
@@ -1449,13 +1870,13 @@ export type RestorePageRevisionInput = {
   expectedUpdatedAt?: string;
 };
 
-export type DuplicatePageInput = {
+export type DuplicatePageInput = PagePlacement & {
   pageId: string;
   parentPageId?: string;
   spaceId?: string;
 };
 
-export type MovePageInput = {
+export type MovePageInput = PagePlacement & {
   pageId: string;
   parentPageId?: string;
   spaceId?: string;
@@ -1603,56 +2024,13 @@ export const normalizePageReference = (pageReference: string): string => {
   return pageSlug.slice(pageSlug.lastIndexOf('-') + 1);
 };
 
-const BASE_62_DIGITS = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
-const POSITION_JITTER_LENGTH = 3;
-
-const integerPartLength = (position: string): number => {
-  const head = position.charCodeAt(0);
-  if (head >= 97 && head <= 122) {
-    return head - 97 + 2;
-  }
-  if (head >= 65 && head <= 90) {
-    return 90 - head + 2;
-  }
-  throw new DocmostError(`Unexpected page position "${position}" from Docmost.`);
-};
-
-const incrementInteger = (integer: string): string | undefined => {
-  const head = integer.charAt(0);
-  const digits = integer.slice(1).split('');
-  for (let index = digits.length - 1; index >= 0; index--) {
-    const next = BASE_62_DIGITS.indexOf(digits[index] ?? '0') + 1;
-    if (next < BASE_62_DIGITS.length) {
-      digits[index] = BASE_62_DIGITS.charAt(next);
-      return head + digits.join('');
-    }
-    digits[index] = '0';
-  }
-  if (head === 'Z') {
-    return 'a0';
-  }
-  if (head === 'z') {
-    return undefined;
-  }
-  const nextHead = String.fromCharCode(head.charCodeAt(0) + 1);
-  if (nextHead > 'a') {
-    digits.push('0');
-  } else {
-    digits.pop();
-  }
-  return nextHead + digits.join('');
-};
-
-// Docmost orders siblings by jittered fractional-index keys of 5 to 12 characters.
 export const positionAfter = (lastPosition: string | undefined): string => {
-  const integer =
-    lastPosition === undefined
-      ? 'a0'
-      : (incrementInteger(lastPosition.slice(0, integerPartLength(lastPosition))) ?? lastPosition);
-  const jitter = Array.from({ length: POSITION_JITTER_LENGTH }, () =>
-    BASE_62_DIGITS.charAt(1 + randomInt(BASE_62_DIGITS.length - 1)),
-  ).join('');
-  return integer + jitter;
+  try {
+    return positionBetween(lastPosition, undefined);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new DocmostError(`Unexpected page position "${lastPosition}" from Docmost (${reason}).`);
+  }
 };
 
 export const createDocmostClient = (config: DocmostConfig) => {
@@ -1776,17 +2154,18 @@ export const createDocmostClient = (config: DocmostConfig) => {
     endpoint: string,
     body: object,
     itemSchema: ItemSchema,
+    maxItems = MAX_LIST_ITEMS,
   ): Promise<{ items: z.infer<ItemSchema>[]; complete: boolean }> => {
     const collectedItems: z.infer<ItemSchema>[] = [];
     let cursor: string | undefined;
     let dropped = false;
     do {
       const result = await post(endpoint, { ...body, limit: PAGE_SIZE, cursor }, paginatedSchema(itemSchema));
-      const room = MAX_LIST_ITEMS - collectedItems.length;
+      const room = maxItems - collectedItems.length;
       collectedItems.push(...result.items.slice(0, room));
       dropped = result.items.length > room;
       cursor = result.meta.hasNextPage ? (result.meta.nextCursor ?? undefined) : undefined;
-    } while (cursor && collectedItems.length < MAX_LIST_ITEMS);
+    } while (cursor && collectedItems.length < maxItems);
     return { items: collectedItems, complete: cursor === undefined && !dropped };
   };
 
@@ -1840,8 +2219,17 @@ export const createDocmostClient = (config: DocmostConfig) => {
     return result.items;
   };
 
-  const getPage = async (pageId: string): Promise<DocmostPage> =>
-    toPage(await post('/pages/info', { pageId: normalizePageReference(pageId), format: 'markdown' }, pageSchema));
+  const getPage = async (pageId: string): Promise<DocmostPage> => {
+    const page = toPage(
+      await post('/pages/info', { pageId: normalizePageReference(pageId), format: 'markdown' }, pageSchema),
+    );
+    if (!page.markdown.includes('@')) {
+      return page;
+    }
+    const editor = await post('/pages/info', { pageId: page.id }, editorPageSchema);
+    const labels = editor.content ? carriedMentionLabels(editor.content) : [];
+    return labels.length === 0 ? page : { ...page, markdown: applyMentionSyntax(page.markdown, labels) };
+  };
 
   const listPageHistory = (pageReference: string, limit: number, cursor?: string) =>
     fetchCursorPage('/pages/history', { pageId: normalizePageReference(pageReference) }, revisionSchema, limit, cursor);
@@ -1853,6 +2241,60 @@ export const createDocmostClient = (config: DocmostConfig) => {
       revisionContentSchema,
     );
     return { ...revision, markdown: content ? editorToMarkdown(content) : '' };
+  };
+
+  const readOwnedRevision = async (pageReference: string, historyId: string) => {
+    const revision = await getPageRevision(historyId);
+    const normalized = normalizePageReference(pageReference);
+    if (normalized !== revision.pageId && normalized !== revision.slugId) {
+      throw new DocmostError(`Revision ${revision.id} belongs to another page, not ${pageReference}.`);
+    }
+    return revision;
+  };
+
+  const diffPageVersions = async (input: {
+    pageId: string;
+    fromHistoryId: string;
+    toHistoryId?: string;
+    context: number;
+    maxLines: number;
+  }) => {
+    const fromId = input.fromHistoryId.trim();
+    const toId = input.toHistoryId?.trim();
+    if (toId !== undefined && toId === fromId) {
+      throw new DocmostError(`Revision ${fromId} cannot be compared with itself.`);
+    }
+    const from = await readOwnedRevision(input.pageId, fromId);
+    const to =
+      toId === undefined
+        ? await post('/pages/info', { pageId: from.pageId }, editorPageSchema).then((page) => ({
+            historyId: 'current',
+            createdAt: page.updatedAt ?? null,
+            title: page.title ?? null,
+            markdown: page.content ? editorToMarkdown(page.content) : '',
+          }))
+        : await readOwnedRevision(input.pageId, toId).then((revision) => ({
+            historyId: revision.id,
+            createdAt: revision.createdAt,
+            title: revision.title ?? null,
+            markdown: revision.markdown,
+          }));
+    const compared = unifiedDiff(from.markdown, to.markdown, { context: input.context, maxLines: input.maxLines });
+    return {
+      pageId: from.pageId,
+      from: {
+        historyId: from.id,
+        createdAt: from.createdAt,
+        author: from.lastUpdatedBy?.name ?? null,
+        title: from.title ?? null,
+      },
+      to: { historyId: to.historyId, createdAt: to.createdAt, title: to.title },
+      titleChanged: (from.title ?? null) !== to.title,
+      stats: { added: compared.added, removed: compared.removed },
+      truncated: compared.truncated,
+      nextFromLine: compared.nextFromLine,
+      diff: compared.diff,
+    };
   };
 
   const listRecentPages = (spaceId: string | undefined, limit: number, cursor?: string) =>
@@ -1931,16 +2373,209 @@ export const createDocmostClient = (config: DocmostConfig) => {
     return UUID_PATTERN.test(normalizedReference) ? normalizedReference : (await getPage(normalizedReference)).id;
   };
 
+  const sidebarBody = async (target: { spaceId: string } | { parentPageId: string }) =>
+    'spaceId' in target ? { spaceId: target.spaceId } : { pageId: await resolvePageId(target.parentPageId) };
+
   const listChildPages = async (
     target: { spaceId: string } | { parentPageId: string },
   ): Promise<{ items: DocmostTreePage[]; complete: boolean }> =>
-    collectPages(
-      '/pages/sidebar-pages',
-      'spaceId' in target ? { spaceId: target.spaceId } : { pageId: await resolvePageId(target.parentPageId) },
-      treePageSchema,
-    );
+    collectPages('/pages/sidebar-pages', await sidebarBody(target), treePageSchema);
 
-  const createPage = async (input: CreatePageInput): Promise<DocmostPage> => {
+  // Docmost's sidebar endpoint returns one level. depth walks it, sharing the 1000-page cap.
+  const listPageTree = async (
+    target: { spaceId: string } | { parentPageId: string },
+    depth: number,
+  ): Promise<{ items: DocmostTreeNode[]; complete: boolean }> => {
+    let remaining = MAX_LIST_ITEMS;
+    const walk = async (
+      nodeTarget: { spaceId: string } | { parentPageId: string },
+      levels: number,
+    ): Promise<{ items: DocmostTreeNode[]; complete: boolean }> => {
+      if (remaining <= 0) {
+        return { items: [], complete: false };
+      }
+      const { items, complete } = await collectPages(
+        '/pages/sidebar-pages',
+        await sidebarBody(nodeTarget),
+        treePageSchema,
+        remaining,
+      );
+      remaining -= items.length;
+      if (levels <= 1) {
+        return { items, complete };
+      }
+      let treeComplete = complete;
+      const withChildren: DocmostTreeNode[] = [];
+      for (const page of items) {
+        if (!page.hasChildren) {
+          withChildren.push({ ...page, children: [] });
+          continue;
+        }
+        if (remaining <= 0) {
+          treeComplete = false;
+          withChildren.push({ ...page, children: [] });
+          continue;
+        }
+        const children = await walk({ parentPageId: page.id }, levels - 1);
+        if (!children.complete) {
+          treeComplete = false;
+        }
+        withChildren.push({ ...page, children: children.items });
+      }
+      return { items: withChildren, complete: treeComplete };
+    };
+    return walk(target, depth);
+  };
+
+  const siblingPosition = async (
+    target: { spaceId: string } | { parentPageId: string },
+    excludePageId: string | undefined,
+    placement: PagePlacement,
+  ): Promise<string> => {
+    const siblings = (await listChildPages(target)).items.filter((sibling) => sibling.id !== excludePageId);
+    const ordered = [...siblings].sort((left, right) =>
+      (left.position ?? '') < (right.position ?? '') ? -1 : left.position === right.position ? 0 : 1,
+    );
+    const where = 'parentPageId' in target ? 'under that parent' : 'at that space root';
+    const anchor = async (reference: string | undefined) => {
+      if (reference === undefined) {
+        return undefined;
+      }
+      const normalized = normalizePageReference(reference);
+      const sibling = ordered.find((candidate) => candidate.id === normalized || candidate.slugId === normalized);
+      if (sibling === undefined) {
+        const page = await getPage(reference);
+        if (page.id === excludePageId) {
+          throw new DocmostError('A page cannot be placed before or after itself. Nothing changed.');
+        }
+        throw new DocmostError(
+          `${page.title ?? page.id} is not a sibling ${where}, so it cannot set where the page goes. Nothing changed.`,
+        );
+      }
+      if (!sibling.position) {
+        throw new DocmostError(
+          `${sibling.title ?? sibling.id} has no sidebar position, so it cannot set where the page goes. Nothing changed.`,
+        );
+      }
+      return sibling;
+    };
+
+    const after = await anchor(placement.afterPageId);
+    const before = await anchor(placement.beforePageId);
+    if (after !== undefined && before !== undefined && after.id === before.id) {
+      throw new DocmostError('beforePageId and afterPageId must be two different siblings. Nothing changed.');
+    }
+
+    let lower = after?.position ?? undefined;
+    let upper = before?.position ?? undefined;
+    if (after !== undefined && before !== undefined) {
+      if ((after.position ?? '') >= (before.position ?? '')) {
+        throw new DocmostError(
+          `${after.title ?? after.id} does not come before ${before.title ?? before.id} in the sidebar. Nothing changed.`,
+        );
+      }
+      const betweenThem = ordered.some(
+        (sibling) =>
+          sibling.id !== after.id &&
+          sibling.id !== before.id &&
+          (sibling.position ?? '') > (after.position ?? '') &&
+          (sibling.position ?? '') < (before.position ?? ''),
+      );
+      if (betweenThem) {
+        throw new DocmostError(
+          `${after.title ?? after.id} and ${before.title ?? before.id} are not next to each other. Nothing changed.`,
+        );
+      }
+    } else if (after !== undefined) {
+      const index = ordered.findIndex((sibling) => sibling.id === after.id);
+      upper = ordered[index + 1]?.position ?? undefined;
+    } else if (before !== undefined) {
+      const index = ordered.findIndex((sibling) => sibling.id === before.id);
+      lower = index > 0 ? (ordered[index - 1]?.position ?? undefined) : undefined;
+    }
+
+    try {
+      return positionBetween(lower, upper);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new DocmostError(`Could not place the page between those siblings (${reason}). Nothing changed.`);
+    }
+  };
+
+  let accountId: Promise<string> | undefined;
+  const currentAccountId = (): Promise<string> => {
+    accountId ??= getCurrentUser().then((current) => current.user.id);
+    return accountId;
+  };
+
+  const mentionContext = async (markdown: string, refused: string): Promise<MentionContext | undefined> => {
+    const members = await findMembers(mentionableText(markdown), refused);
+    return members.size === 0 ? undefined : { members, creatorId: await currentAccountId() };
+  };
+
+  const preparePageContent = async (
+    markdown: string,
+    refused: string,
+  ): Promise<{ content: string | EditorNode; format: 'markdown' | 'json'; splice?: Map<string, Member> }> => {
+    const context = await mentionContext(markdown, refused);
+    if (context === undefined) {
+      return { content: markdown, format: 'markdown' };
+    }
+    try {
+      return { content: { type: 'doc', content: markdownToBlocks(markdown, context) }, format: 'json' };
+    } catch (error) {
+      if (!(error instanceof UnsupportedMarkdownError)) {
+        throw error;
+      }
+      // Docmost's own Markdown parser keeps tables, images and callouts; the sentinels become mention nodes after.
+      return { content: sentinelMarkdown(markdown, context.members), format: 'markdown', splice: context.members };
+    }
+  };
+
+  const hasSentinel = (node: EditorNode): boolean =>
+    (node.text ?? '').includes(MENTION_SENTINEL_START) || (node.content ?? []).some(hasSentinel);
+
+  // Turns the sentinels just written into mention nodes. Through the live document only the blocks holding them
+  // change, merging with anyone editing; without it, the saved page is rewritten from its editor JSON.
+  const materializeMentions = async (pageId: string, members: Map<string, Member>): Promise<DocmostPage> => {
+    const creatorId = await currentAccountId();
+    const attempt = await openLive(pageId);
+    if ('live' in attempt) {
+      const { live } = attempt;
+      try {
+        const blocks = (live.document.content ?? []).filter(hasSentinel);
+        if (blocks.length > 0) {
+          live.transact(() => {
+            for (const block of blocks) {
+              live.insertBlocks(block, [spliceMentions(block, members, creatorId)]);
+            }
+            live.deleteBlocks(blocks);
+          });
+          await live.confirm(LIVE_CONFIRM_TIMEOUT_MS);
+        }
+      } catch (error) {
+        throw error instanceof LiveUnconfirmedError ? new DocmostError(error.message) : error;
+      } finally {
+        live.close();
+      }
+      return getPage(pageId);
+    }
+    const editor = await post('/pages/info', { pageId }, editorPageSchema);
+    return toPage(
+      await post(
+        '/pages/update',
+        {
+          pageId,
+          content: spliceMentions(editor.content ?? { type: 'doc' }, members, creatorId),
+          operation: 'replace',
+          format: 'json',
+        },
+        pageSchema,
+      ),
+    );
+  };
+
+  const createPage = async (input: CreatePageInput): Promise<DocmostPage & { placementFailed?: string }> => {
     let { spaceId, parentPageId } = input;
     if (parentPageId) {
       const parentPage = await getPage(parentPageId);
@@ -1954,13 +2589,44 @@ export const createDocmostClient = (config: DocmostConfig) => {
       throw new DocmostError('Provide spaceId, parentPageId, or both.');
     }
 
-    return toPage(
+    const placement =
+      input.beforePageId !== undefined || input.afterPageId !== undefined
+        ? { beforePageId: input.beforePageId, afterPageId: input.afterPageId }
+        : undefined;
+    // /pages/create has no position field; Docmost appends the page, and /pages/move puts it in place.
+    const position =
+      placement === undefined
+        ? undefined
+        : await siblingPosition(parentPageId === undefined ? { spaceId } : { parentPageId }, undefined, placement);
+    const prepared = await preparePageContent(input.markdown, 'Nothing was created.');
+    const created = toPage(
       await post(
         '/pages/create',
-        { spaceId, parentPageId, title: input.title, icon: input.icon, content: input.markdown, format: 'markdown' },
+        {
+          spaceId,
+          parentPageId,
+          title: input.title,
+          icon: input.icon,
+          content: prepared.content,
+          format: prepared.format,
+        },
         pageSchema,
       ),
     );
+    const page = prepared.splice === undefined ? created : await materializeMentions(created.id, prepared.splice);
+    if (position === undefined) {
+      return page;
+    }
+    try {
+      await post('/pages/move', { pageId: page.id, parentPageId: page.parentPageId ?? null, position }, z.unknown());
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      return {
+        ...page,
+        placementFailed: `The page was created at the end of its siblings and could not be moved into place: ${reason}`,
+      };
+    }
+    return getPage(page.id);
   };
 
   const openLive = async (pageId: string, readOnly = false): Promise<{ live: LiveDocument } | { skipped: string }> => {
@@ -2050,15 +2716,31 @@ export const createDocmostClient = (config: DocmostConfig) => {
         }
       }
     }
-    const contentFields =
-      input.markdown === undefined ? {} : { content: input.markdown, operation: input.operation, format: 'markdown' };
-    return toPage(
+    if (input.markdown === undefined) {
+      return toPage(
+        await post(
+          '/pages/update',
+          { pageId: normalizePageReference(input.pageId), title: input.title, icon: input.icon },
+          pageSchema,
+        ),
+      );
+    }
+    const prepared = await preparePageContent(input.markdown, 'Nothing changed.');
+    const page = toPage(
       await post(
         '/pages/update',
-        { pageId: normalizePageReference(input.pageId), title: input.title, icon: input.icon, ...contentFields },
+        {
+          pageId: normalizePageReference(input.pageId),
+          title: input.title,
+          icon: input.icon,
+          content: prepared.content,
+          operation: input.operation,
+          format: prepared.format,
+        },
         pageSchema,
       ),
     );
+    return prepared.splice === undefined ? page : materializeMentions(page.id, prepared.splice);
   };
 
   const editPage = async (input: EditPageInput): Promise<EditPageResult> => {
@@ -2083,7 +2765,9 @@ export const createDocmostClient = (config: DocmostConfig) => {
 
   const editSection = async (input: EditSectionInput) => {
     const expectedTime = parseExpectedUpdatedAt(input.expectedUpdatedAt);
-    const newBlocks = input.operation === 'delete' ? [] : markdownToBlocks(input.markdown ?? '');
+    const mentions =
+      input.operation === 'delete' ? undefined : await mentionContext(input.markdown ?? '', 'Nothing changed.');
+    const newBlocks = input.operation === 'delete' ? [] : markdownToBlocks(input.markdown ?? '', mentions);
     if (input.operation !== 'delete' && newBlocks.length === 0) {
       throw new DocmostError('markdown has no content to write. Nothing changed.');
     }
@@ -2100,6 +2784,15 @@ export const createDocmostClient = (config: DocmostConfig) => {
           : input.operation === 'replace'
             ? section.body
             : [];
+      // A comment keeps its thread when its text goes (counted in commentHighlightsRemoved); other content would be lost.
+      const lossyContent = findMarkdownLossyContent({ type: 'doc', content: removed }).filter(
+        (kind) => kind !== 'comment',
+      );
+      if (lossyContent.length > 0) {
+        throw new DocmostError(
+          `Refused: this section holds content Markdown cannot carry (${lossyContent.join(', ')}), which this edit would delete. Nothing changed.`,
+        );
+      }
       const after = input.operation === 'append' ? (section.body.at(-1) ?? section.heading) : section.heading;
       const result = {
         section: section.text,
@@ -2148,6 +2841,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
       throw new DocmostError('rows is empty. Nothing changed.');
     }
     const expectedTime = parseExpectedUpdatedAt(input.expectedUpdatedAt);
+    const mentions = await mentionContext(input.rows.flat().join('\n'), 'Nothing changed.');
     const editorPage = await post('/pages/info', { pageId: normalizePageReference(input.pageId) }, editorPageSchema);
     refuseStaleWrite(editorPage, input.expectedUpdatedAt, expectedTime);
     const attempt = await openLive(editorPage.id);
@@ -2156,7 +2850,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
       // Opening the live document can take seconds, so the saved page is read again just before it is rewritten.
       const document = live?.document ??
         (await post('/pages/info', { pageId: editorPage.id }, editorPageSchema)).content ?? { type: 'doc' };
-      const plan = planTableRows(document, input);
+      const plan = planTableRows(document, input, mentions);
       const result = { table: plan.tableNumber, rowsAdded: plan.rows.length, columns: plan.columns };
       const { content: _content, ...pageFields } = editorPage;
       if (live !== undefined) {
@@ -2279,17 +2973,19 @@ export const createDocmostClient = (config: DocmostConfig) => {
     const latestPage = await post('/pages/info', { pageId: editorPage.id }, editorPageSchema);
     refuseLossyRewrite(latestPage, inPlaceReason);
     refuseUnsavedTyping(live, latestPage);
-    const page = toPage(
+    const prepared = await preparePageContent(bodyParts.join(newText), 'Nothing changed.');
+    const written = toPage(
       await post(
         '/pages/update',
-        { pageId: editorPage.id, content: bodyParts.join(newText), operation: 'replace', format: 'markdown' },
+        { pageId: editorPage.id, content: prepared.content, operation: 'replace', format: prepared.format },
         pageSchema,
       ),
     );
+    const page = prepared.splice === undefined ? written : await materializeMentions(editorPage.id, prepared.splice);
     return { page, replacements, editedInPlace: false };
   };
 
-  const findMembers = async (text: string): Promise<Map<string, Member>> => {
+  const findMembers = async (text: string, refused: string): Promise<Map<string, Member>> => {
     const names = [...new Set([...text.matchAll(MENTION_PATTERN)].map((match) => (match[1] ?? '').trim()))];
     const members = new Map<string, Member>();
     for (const name of names) {
@@ -2301,7 +2997,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
       const exactMatches = users.filter((user) => normalizeName(user.name ?? '') === normalizeName(name));
       if (exactMatches.length === 1 && users.length >= MENTION_SEARCH_LIMIT) {
         throw new DocmostError(
-          `Refused: at least ${MENTION_SEARCH_LIMIT} members match "${name}", so the mention can't be confirmed as unique. Nothing was posted.`,
+          `Refused: at least ${MENTION_SEARCH_LIMIT} members match "${name}", so the mention can't be confirmed as unique. ${refused}`,
         );
       }
       const [member] = exactMatches;
@@ -2309,8 +3005,8 @@ export const createDocmostClient = (config: DocmostConfig) => {
         const closest = users.flatMap((user) => (user.name ? [user.name] : [])).slice(0, 5);
         throw new DocmostError(
           exactMatches.length === 0
-            ? `Refused: no member is named "${name}"${closest.length > 0 ? `; closest: ${closest.join(', ')}` : ''}. Nothing was posted.`
-            : `Refused: ${exactMatches.length} members are named "${name}", so the mention is ambiguous. Nothing was posted.`,
+            ? `Refused: no member is named "${name}"${closest.length > 0 ? `; closest: ${closest.join(', ')}` : ''}. ${refused}`
+            : `Refused: ${exactMatches.length} members are named "${name}", so the mention is ambiguous. ${refused}`,
         );
       }
       members.set(normalizeName(name), { id: member.id, name: member.name ?? name });
@@ -2319,7 +3015,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
   };
 
   const buildCommentContent = async (text: string): Promise<string> => {
-    const content = commentContent(text, await findMembers(text));
+    const content = commentContent(text, await findMembers(text, 'Nothing was posted.'));
     if ((content.content ?? []).length === 0) {
       throw new DocmostError('Refused: the comment text is empty. Nothing was posted.');
     }
@@ -2536,14 +3232,27 @@ export const createDocmostClient = (config: DocmostConfig) => {
         `Parent page ${input.parentPageId} is in space ${parentPage.spaceId}, not ${input.spaceId}.`,
       );
     }
+    const wantsPlacement = input.beforePageId !== undefined || input.afterPageId !== undefined;
+    if (parentPage === undefined && input.spaceId === undefined && !wantsPlacement) {
+      throw new DocmostError('Provide parentPageId or spaceId.');
+    }
     const spaceId = parentPage?.spaceId ?? input.spaceId ?? page.spaceId;
+    const explicitRoot = parentPage === undefined && input.spaceId !== undefined;
+    const parentId = parentPage ? parentPage.id : explicitRoot ? null : (page.parentPageId ?? null);
+    const target = parentId === null ? { spaceId } : { parentPageId: parentId };
+    const placedPosition = wantsPlacement
+      ? await siblingPosition(target, page.id, {
+          beforePageId: input.beforePageId,
+          afterPageId: input.afterPageId,
+        })
+      : undefined;
     if (spaceId !== page.spaceId) {
       await post('/pages/move-to-space', { pageId: page.id, spaceId }, z.unknown());
     }
-    if (parentPage || spaceId === page.spaceId) {
-      const target = parentPage ? { parentPageId: parentPage.id } : { spaceId };
-      const position = positionAfter(await lastChildPosition(target, page.id));
-      await post('/pages/move', { pageId: page.id, parentPageId: parentPage?.id ?? null, position }, z.unknown());
+    const placeInParent = parentPage !== undefined || wantsPlacement || (explicitRoot && spaceId === page.spaceId);
+    if (placeInParent) {
+      const position = placedPosition ?? positionAfter(await lastChildPosition(target, page.id));
+      await post('/pages/move', { pageId: page.id, parentPageId: parentId, position }, z.unknown());
     }
     return getPage(page.id);
   };
@@ -2578,23 +3287,51 @@ export const createDocmostClient = (config: DocmostConfig) => {
       );
     }
     const spaceId = parentPage?.spaceId ?? input.spaceId ?? page.spaceId;
+    const wantsPlacement = input.beforePageId !== undefined || input.afterPageId !== undefined;
+    const placement = wantsPlacement ? { beforePageId: input.beforePageId, afterPageId: input.afterPageId } : undefined;
+    if (placement !== undefined) {
+      const destinationParentId =
+        parentPage !== undefined
+          ? parentPage.id
+          : input.spaceId !== undefined && input.spaceId !== page.spaceId
+            ? null
+            : (page.parentPageId ?? null);
+      await siblingPosition(
+        destinationParentId === null ? { spaceId } : { parentPageId: destinationParentId },
+        undefined,
+        placement,
+      );
+    }
     const copy = await post(
       '/pages/duplicate',
       { pageId: page.id, ...(spaceId === page.spaceId ? {} : { spaceId }) },
       duplicatedPageSchema,
     );
     const subpagesCopied = copy.childPageIds?.length ?? 0;
-    if (parentPage === undefined) {
+    if (parentPage === undefined && placement === undefined) {
       return { page: toPage(copy), subpagesCopied };
     }
     try {
-      return { page: await movePage({ pageId: copy.id, parentPageId: parentPage.id }), subpagesCopied };
+      return {
+        page: await movePage({
+          pageId: copy.id,
+          ...(parentPage ? { parentPageId: parentPage.id } : {}),
+          ...(parentPage === undefined && input.spaceId !== undefined && input.spaceId !== page.spaceId
+            ? { spaceId: input.spaceId }
+            : {}),
+          ...placement,
+        }),
+        subpagesCopied,
+      };
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       return {
         page: toPage(copy),
         subpagesCopied,
-        moveFailed: `The copy was made but not moved under ${parentPage.title ?? parentPage.id}: ${reason}`,
+        moveFailed:
+          parentPage === undefined
+            ? `The copy was made but not placed among its siblings: ${reason}`
+            : `The copy was made but not moved under ${parentPage.title ?? parentPage.id}: ${reason}`,
       };
     }
   };
@@ -2747,6 +3484,190 @@ export const createDocmostClient = (config: DocmostConfig) => {
   const deleteAttachment = async (attachmentId: string) => {
     await requireVersion('0.97', post('/attachments/delete', { attachmentId: attachmentId.trim() }, z.unknown()));
     return { id: attachmentId.trim(), deleted: true };
+  };
+
+  const getSpace = async (spaceId: string) => {
+    const space = await post('/spaces/info', { spaceId }, spaceInfoSchema);
+    const homePage = space.homePage;
+    let watching: boolean | undefined;
+    try {
+      watching = (await post('/spaces/watch-status', { spaceId: space.id }, z.object({ watching: z.boolean() })))
+        .watching;
+    } catch (error) {
+      if (!(error instanceof DocmostError) || (error.status !== 403 && error.status !== 404)) {
+        throw error;
+      }
+    }
+    return {
+      id: space.id,
+      name: space.name,
+      slug: space.slug,
+      description: space.description ?? null,
+      visibility: space.visibility ?? null,
+      memberCount: space.memberCount ?? null,
+      role: space.membership?.role ?? null,
+      ...(watching === undefined ? {} : { watching }),
+      homePage:
+        homePage === undefined || homePage === null
+          ? null
+          : {
+              id: homePage.id,
+              slugId: homePage.slugId,
+              title: homePage.title ?? null,
+              icon: homePage.icon ?? null,
+              url: pageUrl(homePage.slugId),
+            },
+    };
+  };
+
+  const listWatchedSpaceIds = async (): Promise<string[] | undefined> => {
+    try {
+      return (await post('/spaces/watched-ids', {}, watchedSpaceIdsSchema)).items;
+    } catch (error) {
+      // Watch state is extra detail: get_workspace must still answer when it can't be read.
+      if (error instanceof MissingEndpointError || (error instanceof DocmostError && error.status === 403)) {
+        return undefined;
+      }
+      throw error;
+    }
+  };
+
+  const listNotifications = async (type: 'direct' | 'updates' | 'all' | undefined, limit: number, cursor?: string) => {
+    const [{ items, nextCursor }, unread] = await Promise.all([
+      fetchCursorPage('/notifications', type === undefined ? {} : { type }, notificationSchema, limit, cursor),
+      post('/notifications/unread-count', {}, z.object({ count: z.number() })),
+    ]);
+    return {
+      unreadCount: unread.count,
+      notifications: items.map((notification) => ({
+        id: notification.id,
+        type: notification.type,
+        createdAt: notification.createdAt,
+        readAt: notification.readAt ?? null,
+        actor: notification.actor?.name ?? null,
+        page:
+          notification.page === undefined || notification.page === null
+            ? null
+            : {
+                id: notification.page.id,
+                title: notification.page.title ?? null,
+                slugId: notification.page.slugId ?? null,
+                url: notification.page.slugId ? pageUrl(notification.page.slugId) : null,
+              },
+        space:
+          notification.space === undefined || notification.space === null
+            ? null
+            : {
+                id: notification.space.id,
+                name: notification.space.name ?? null,
+                slug: notification.space.slug ?? null,
+              },
+      })),
+      nextCursor,
+    };
+  };
+
+  const markNotificationsRead = async (input: { notificationIds?: string[]; all?: boolean }) => {
+    if (input.all === true) {
+      await post('/notifications/mark-all-read', {}, z.unknown().nullish());
+    } else {
+      await post('/notifications/mark-read', { notificationIds: input.notificationIds }, z.unknown().nullish());
+    }
+    return { unreadCount: (await post('/notifications/unread-count', {}, z.object({ count: z.number() }))).count };
+  };
+
+  const favoriteSpace = (space: z.infer<typeof favoriteSchema>['space']) =>
+    space === undefined || space === null ? null : { id: space.id, name: space.name ?? null };
+
+  const listFavorites = async (
+    type: 'page' | 'space' | undefined,
+    spaceId: string | undefined,
+    limit: number,
+    cursor?: string,
+  ) => {
+    const body: { type?: 'page' | 'space'; spaceId?: string } = {};
+    if (type !== undefined) {
+      body.type = type;
+    }
+    if (spaceId !== undefined) {
+      body.spaceId = spaceId;
+    }
+    const { items, nextCursor } = await fetchCursorPage('/favorites', body, favoriteSchema, limit, cursor);
+    return {
+      favorites: items.map((favorite) => {
+        if (favorite.type === 'space') {
+          const space = favorite.space;
+          return {
+            type: favorite.type,
+            id: space?.id ?? favorite.spaceId ?? favorite.id,
+            title: null,
+            name: space?.name ?? null,
+            slugId: null,
+            space: favoriteSpace(space),
+            url: space?.slug ? `${config.baseUrl}/s/${space.slug}` : null,
+          };
+        }
+        if (favorite.type === 'template') {
+          const template = favorite.template;
+          return {
+            type: favorite.type,
+            id: template?.id ?? favorite.templateId ?? favorite.id,
+            title: template?.title ?? null,
+            name: null,
+            slugId: null,
+            space: favoriteSpace(favorite.space),
+            url: null,
+          };
+        }
+        const page = favorite.page;
+        return {
+          type: favorite.type,
+          id: page?.id ?? favorite.pageId ?? favorite.id,
+          title: page?.title ?? null,
+          name: null,
+          slugId: page?.slugId ?? null,
+          space: favoriteSpace(favorite.space),
+          url: page?.slugId ? pageUrl(page.slugId) : null,
+        };
+      }),
+      nextCursor,
+    };
+  };
+
+  const updateFavorite = async (input: {
+    type: 'page' | 'space';
+    pageId?: string;
+    spaceId?: string;
+    favorite: boolean;
+  }) => {
+    const endpoint = input.favorite ? '/favorites/add' : '/favorites/remove';
+    if (input.type === 'page') {
+      const pageId = await resolvePageId(input.pageId ?? '');
+      await post(endpoint, { type: 'page', pageId }, z.unknown().nullish());
+      return { type: 'page' as const, pageId, favorite: input.favorite };
+    }
+    const spaceId = input.spaceId ?? '';
+    await post(endpoint, { type: 'space', spaceId }, z.unknown().nullish());
+    return { type: 'space' as const, spaceId, favorite: input.favorite };
+  };
+
+  const setWatch = async (input: { pageId?: string; spaceId?: string; watching: boolean }) => {
+    if (input.pageId !== undefined) {
+      const pageId = await resolvePageId(input.pageId);
+      const result = await post(
+        input.watching ? '/pages/watch' : '/pages/unwatch',
+        { pageId },
+        z.object({ watching: z.boolean() }),
+      );
+      return { pageId, watching: result.watching };
+    }
+    const spaceId = input.spaceId ?? '';
+    const result = await post(
+      input.watching ? '/spaces/watch' : '/spaces/unwatch',
+      { spaceId },
+      z.object({ watching: z.boolean() }),
+    );
+    return { spaceId, watching: result.watching };
   };
 
   const createSpace = (input: CreateSpaceInput): Promise<DocmostSpace> =>
@@ -2950,11 +3871,20 @@ export const createDocmostClient = (config: DocmostConfig) => {
   return {
     pageUrl,
     listSpaces,
+    getSpace,
+    listWatchedSpaceIds,
+    listNotifications,
+    markNotificationsRead,
+    listFavorites,
+    updateFavorite,
+    setWatch,
     listChildPages,
+    listPageTree,
     searchPages,
     getPage,
     listPageHistory,
     getPageRevision,
+    diffPageVersions,
     listRecentPages,
     getBreadcrumbs,
     getCurrentUser,

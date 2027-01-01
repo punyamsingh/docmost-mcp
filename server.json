@@ -37,8 +37,48 @@
           "isSecret": true
         },
         {
+          "name": "DOCMOST_AUTH_TOKEN",
+          "description": "authToken cookie from a browser signed in to Docmost. Use it instead of DOCMOST_EMAIL and DOCMOST_PASSWORD for an account with MFA. Ignored when both email and password are set",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
           "name": "DOCMOST_COLLAB_URL",
           "description": "Docmost's collaboration websocket, if not DOCMOST_URL + /collab (Docmost's COLLAB_URL setting)",
+          "isRequired": false
+        },
+        {
+          "name": "DOCMOST_READ_ONLY",
+          "description": "When true, 1 or yes, list only tools that leave Docmost unchanged: reading, searching, listing and exporting. false, 0, no or unset keeps the write tools",
+          "isRequired": false,
+          "format": "boolean"
+        },
+        {
+          "name": "DOCMOST_IMPORT_WAIT_SECONDS",
+          "description": "Seconds to wait for a .zip or folder import before returning its task id if it is still running. Defaults to 120",
+          "isRequired": false,
+          "format": "number"
+        },
+        {
+          "name": "DOCMOST_MCP_PORT",
+          "description": "Port for Streamable HTTP. Setting this, or passing --http, serves HTTP instead of stdio. Defaults to 3000",
+          "isRequired": false,
+          "format": "number"
+        },
+        {
+          "name": "DOCMOST_MCP_HOST",
+          "description": "Bind address for Streamable HTTP. Defaults to 127.0.0.1. A host that is not loopback requires DOCMOST_MCP_TOKEN",
+          "isRequired": false
+        },
+        {
+          "name": "DOCMOST_MCP_TOKEN",
+          "description": "Bearer token clients must send as Authorization when Streamable HTTP is on. Required to bind to a host that is not loopback",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "XDG_CACHE_HOME",
+          "description": "Directory for the cached Docmost session, stored in $XDG_CACHE_HOME/docmost-mcp. Defaults to ~/.cache",
           "isRequired": false
         }
       ]

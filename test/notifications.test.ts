@@ -1,0 +1,155 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { ACCOUNT, makePage, SPACE_ID, type FakeNotification } from './fake-docmost.ts';
+import { startHarness } from './helpers.ts';
+
+const notice = (id: string, type: string, createdAt: string, readAt?: string): FakeNotification => ({
+  id,
+  type,
+  createdAt,
+  readAt: readAt ?? null,
+  pageId: 'p1',
+  spaceId: SPACE_ID,
+  actorId: ACCOUNT.id,
+});
+
+const resultOf = (result: { isError: boolean; text: string; structured?: unknown }) => {
+  assert.equal(result.isError, false, result.text);
+  const parsed = JSON.parse(result.text);
+  assert.deepEqual(result.structured, parsed);
+  return parsed;
+};
+
+const notifications = [
+  notice('n1', 'comment.created', '2026-11-20T10:00:00.000Z'),
+  notice('n2', 'page.updated', '2026-11-22T10:00:00.000Z'),
+  notice('n3', 'page.user_mention', '2026-11-21T10:00:00.000Z', '2026-11-21T11:00:00.000Z'),
+];
+
+test('lists notifications newest first, filters by type, and pages with a cursor', async (t) => {
+  const { docmost, server } = await startHarness(t, [makePage({ id: 'p1', title: 'Notes' })], { notifications });
+
+  const first = resultOf(await server.call('list_notifications', { limit: 2 }));
+  assert.equal(first.unreadCount, 2);
+  assert.deepEqual(
+    first.notifications.map((item: { id: string; type: string; readAt: string | null }) => [
+      item.id,
+      item.type,
+      item.readAt,
+    ]),
+    [
+      ['n2', 'page.updated', null],
+      ['n3', 'page.user_mention', '2026-11-21T11:00:00.000Z'],
+    ],
+  );
+  assert.equal(first.notifications[0].actor, ACCOUNT.name);
+  assert.equal(first.notifications[0].page.title, 'Notes');
+  assert.equal(first.notifications[0].page.url, `${docmost.url}/p/Sp1`);
+  assert.equal(first.notifications[0].space.name, 'General');
+  assert.equal(typeof first.nextCursor, 'string');
+
+  const rest = resultOf(await server.call('list_notifications', { limit: 2, cursor: first.nextCursor }));
+  assert.deepEqual(
+    rest.notifications.map((item: { id: string }) => item.id),
+    ['n1'],
+  );
+  assert.equal(rest.nextCursor, null);
+
+  const updates = resultOf(await server.call('list_notifications', { type: 'updates' }));
+  assert.deepEqual(
+    updates.notifications.map((item: { id: string }) => item.id),
+    ['n2'],
+  );
+  const direct = resultOf(await server.call('list_notifications', { type: 'direct' }));
+  assert.deepEqual(
+    direct.notifications.map((item: { type: string }) => item.type),
+    ['page.user_mention', 'comment.created'],
+  );
+  assert.deepEqual(
+    docmost.requests.filter((entry) => entry.endpoint === '/notifications').map((entry) => entry.body.type ?? null),
+    [null, null, 'updates', 'direct'],
+  );
+});
+
+test('marks selected notifications read, or all of them, and refuses a mixed request', async (t) => {
+  const { docmost, server } = await startHarness(t, [makePage({ id: 'p1' })], { notifications });
+
+  const marked = resultOf(await server.call('mark_notifications_read', { notificationIds: ['n1', 'n3'] }));
+  assert.equal(marked.unreadCount, 1);
+  assert.deepEqual(docmost.requests.at(-2)?.body, { notificationIds: ['n1', 'n3'] });
+  assert.equal(docmost.requests.at(-2)?.endpoint, '/notifications/mark-read');
+
+  const again = resultOf(await server.call('mark_notifications_read', { notificationIds: ['n1'] }));
+  assert.equal(again.unreadCount, 1);
+
+  const all = resultOf(await server.call('mark_notifications_read', { all: true }));
+  assert.equal(all.unreadCount, 0);
+  assert.equal(docmost.requests.at(-2)?.endpoint, '/notifications/mark-all-read');
+
+  const mixed = await server.call('mark_notifications_read', { notificationIds: ['n2'], all: true });
+  assert.equal(mixed.isError, true);
+  assert.equal(mixed.text, 'Pass notificationIds, or all: true, and not both.');
+  const neither = await server.call('mark_notifications_read');
+  assert.equal(neither.text, 'Pass notificationIds, or all: true, and not both.');
+});
+
+test('watches and unwatches a page or a space, and reports that on the workspace and the space', async (t) => {
+  const { docmost, server } = await startHarness(t, [makePage({ id: 'p1' })], { watchedSpaceIds: [SPACE_ID] });
+
+  const workspace = resultOf(await server.call('get_workspace'));
+  assert.equal(workspace.spaces[0].watching, true);
+  const space = resultOf(await server.call('get_space', { spaceId: SPACE_ID }));
+  assert.equal(space.watching, true);
+
+  const unwatched = resultOf(await server.call('set_watch', { spaceId: SPACE_ID, watching: false }));
+  assert.deepEqual(unwatched, { spaceId: SPACE_ID, watching: false });
+  assert.equal(resultOf(await server.call('get_space', { spaceId: SPACE_ID })).watching, false);
+
+  const watched = resultOf(await server.call('set_watch', { pageId: `${docmost.url}/p/page-Sp1`, watching: true }));
+  assert.deepEqual(watched, { pageId: 'p1', watching: true });
+  const stopped = resultOf(await server.call('set_watch', { pageId: 'p1', watching: false }));
+  assert.deepEqual(stopped, { pageId: 'p1', watching: false });
+  assert.deepEqual(
+    docmost.requests
+      .filter((entry) => entry.endpoint.endsWith('/watch') || entry.endpoint.endsWith('/unwatch'))
+      .map((entry) => [entry.endpoint, entry.body]),
+    [
+      ['/spaces/unwatch', { spaceId: SPACE_ID }],
+      ['/pages/watch', { pageId: 'p1' }],
+      ['/pages/unwatch', { pageId: 'p1' }],
+    ],
+  );
+
+  const both = await server.call('set_watch', { pageId: 'p1', spaceId: SPACE_ID, watching: true });
+  assert.equal(both.text, 'Pass pageId or spaceId, and not both.');
+  const missing = await server.call('set_watch', { pageId: 'missing', watching: true });
+  assert.match(missing.text, /Page not found/);
+});
+
+test('an older Docmost without watch endpoints still returns the workspace and the space', async (t) => {
+  const { docmost, server } = await startHarness(t, [makePage({ id: 'p1' })]);
+  docmost.removeEndpoints('/spaces/watched-ids', '/spaces/watch-status');
+
+  const workspace = resultOf(await server.call('get_workspace'));
+  assert.equal(workspace.spaces[0].watching, undefined);
+  const space = resultOf(await server.call('get_space', { spaceId: SPACE_ID }));
+  assert.equal(space.watching, undefined);
+});
+
+test('a space the account cannot inspect for watches still returns the space', async (t) => {
+  const { docmost, server } = await startHarness(t, []);
+  docmost.failEndpoint('/spaces/watch-status', 403, 'Forbidden');
+
+  const space = resultOf(await server.call('get_space', { spaceId: SPACE_ID }));
+  assert.equal(space.watching, undefined);
+  assert.equal(space.name, 'General');
+});
+
+test('get_workspace still answers when the watched spaces cannot be read', async (t) => {
+  const { docmost, server } = await startHarness(t, []);
+  docmost.failEndpoint('/spaces/watched-ids', 403, 'Forbidden');
+
+  const workspace = resultOf(await server.call('get_workspace'));
+  assert.equal(workspace.spaces[0].watching, undefined);
+  assert.equal(workspace.spaces[0].name, 'General');
+});

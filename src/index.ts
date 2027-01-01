@@ -13,6 +13,7 @@ import {
   type DocmostClient,
   type DocmostLinkedPage,
   type DocmostPage,
+  type DocmostTreeNode,
 } from './docmost.js';
 import { startHttpServer } from './http.js';
 
@@ -60,6 +61,16 @@ const summarizePage = (client: DocmostClient, page: DocmostPage) => ({
   parentPageId: page.parentPageId ?? null,
   url: client.pageUrl(page.slugId),
   updatedAt: page.updatedAt ?? null,
+});
+
+const summarizeTreePage = (client: DocmostClient, page: DocmostTreeNode): PageListItem => ({
+  id: page.id,
+  slugId: page.slugId,
+  title: page.title,
+  hasChildren: page.hasChildren ?? false,
+  url: client.pageUrl(page.slugId),
+  updatedAt: page.updatedAt ?? null,
+  ...(page.children === undefined ? {} : { children: page.children.map((child) => summarizeTreePage(client, child)) }),
 });
 
 const summarizeLinkedPage = (client: DocmostClient, page: DocmostLinkedPage) => ({
@@ -221,7 +232,38 @@ const liveMergeOutput = z.boolean().describe('Whether the change went into the l
 
 const liveMergeSkippedOutput = z.string().optional().describe('Why the live document was not used.');
 
-const spaceOutput = spaceSchema.loose();
+const spaceOutput = spaceSchema.loose().extend({
+  watching: z
+    .boolean()
+    .optional()
+    .describe('Whether this account watches the space. Absent when this Docmost has no space-watch API.'),
+});
+
+const spaceDetailsOutput = z.looseObject({
+  id: z.string(),
+  name: z.string(),
+  slug: z.string(),
+  description: z.string().nullable(),
+  visibility: z.string().nullable().describe('open, visible to every workspace member, or private.'),
+  memberCount: z.number().nullable(),
+  role: z.string().nullable().describe("This account's role in the space: admin, writer or reader."),
+  watching: z
+    .boolean()
+    .optional()
+    .describe(
+      'Whether this account watches the space. Absent when this Docmost has no space-watch API, or the account cannot read space settings.',
+    ),
+  homePage: z
+    .looseObject({
+      id: z.string(),
+      slugId: z.string(),
+      title: z.string().nullable(),
+      icon: z.string().nullable(),
+      url: z.string(),
+    })
+    .nullable()
+    .describe('The page opened for this space, or null when it has none.'),
+});
 
 const memberOutput = z.looseObject({
   id: z.string(),
@@ -239,17 +281,33 @@ const workspaceOutput = z.looseObject({
 
 const memberListOutput = z.looseObject({ members: z.array(memberOutput), nextCursor: nextCursorOutput });
 
+type PageListItem = {
+  id: string;
+  slugId: string;
+  title?: string | null;
+  hasChildren: boolean;
+  url: string;
+  updatedAt: string | null;
+  children?: PageListItem[];
+};
+
+const pageListItemSchema: z.ZodType<PageListItem> = z.lazy(() =>
+  z.looseObject({
+    id: z.string(),
+    slugId: z.string(),
+    title: z.string().nullish(),
+    hasChildren: z.boolean(),
+    url: z.string(),
+    updatedAt: z.string().nullable(),
+    children: z
+      .array(pageListItemSchema)
+      .optional()
+      .describe('Nested pages when depth is greater than 1; absent on the deepest level.'),
+  }),
+);
+
 const pageListOutput = z.looseObject({
-  pages: z.array(
-    z.looseObject({
-      id: z.string(),
-      slugId: z.string(),
-      title: z.string().nullish(),
-      hasChildren: z.boolean(),
-      url: z.string(),
-      updatedAt: z.string().nullable(),
-    }),
-  ),
+  pages: z.array(pageListItemSchema),
   note: z.string().optional().describe('Set when the list of pages was cut short.'),
 });
 
@@ -271,6 +329,26 @@ const foundPagesOutput = z.looseObject({
     }),
   ),
   nextCursor: nextCursorOutput,
+});
+
+const diffVersionOutput = z.looseObject({
+  historyId: z.string(),
+  createdAt: z.string().nullable(),
+  title: z.string().nullable(),
+});
+
+const diffPageVersionsOutput = z.looseObject({
+  pageId: z.string(),
+  from: diffVersionOutput.extend({ author: z.string().nullable() }),
+  to: diffVersionOutput,
+  titleChanged: z.boolean(),
+  stats: z.looseObject({ added: z.number(), removed: z.number() }),
+  truncated: z.boolean(),
+  nextFromLine: z
+    .number()
+    .nullable()
+    .describe('From-side line where the diff was cut; null when the whole diff is included.'),
+  diff: z.string().describe('Unified diff of the two Markdown renderings; empty when the bodies match.'),
 });
 
 const pageHistoryOutput = z.looseObject({
@@ -300,6 +378,16 @@ const linkedPagesOutput = z.looseObject({
   ),
   nextCursor: nextCursorOutput,
 });
+
+const beforePageSchema = pageReferenceSchema
+  .optional()
+  .describe(
+    'Place the page immediately before this sibling. It must already sit under the same parent; with afterPageId the two must be next to each other.',
+  );
+
+const afterPageSchema = pageReferenceSchema
+  .optional()
+  .describe('Place the page immediately after this sibling. It must already sit under the same parent.');
 
 const pageOutput = z.looseObject({
   id: z.string(),
@@ -335,9 +423,21 @@ const replacedTextOutput = pageOutput.extend({
   liveMergeSkipped: liveMergeSkippedOutput,
 });
 
+const createdPageOutput = pageOutput.extend({
+  placementFailed: z
+    .string()
+    .optional()
+    .describe(
+      'Set when the page was created at the end because it could not be placed before or after the requested sibling.',
+    ),
+});
+
 const movedPageOutput = pageOutput.extend({
   subpagesCopied: z.number().optional(),
-  moveFailed: z.string().optional().describe('Set when the copy was made but not moved under the parent page.'),
+  moveFailed: z
+    .string()
+    .optional()
+    .describe('Set when the copy was made but could not be moved under the parent page or placed among its siblings.'),
 });
 
 const deletedPageOutput = pageOutput.extend({ inTrash: z.boolean(), note: z.string().optional() });
@@ -489,7 +589,7 @@ const createServer = (): McpServer => {
     {
       instructions: readOnly
         ? 'Read-only Docmost wiki access: the tools that change Docmost are turned off. Every page argument accepts a page id, slug id or page URL.'
-        : 'Docmost wiki access. Every page argument accepts a page id, slug id or page URL. Read a page with get_page before changing it. For small changes use replace_page_text with text copied exactly from get_page output. To rewrite, add to or remove the part of a page under one heading, use update_page with heading. To add rows to a table, use update_page with rows. For whole-body rewrites use update_page with operation replace and pass the updatedAt from your read as expectedUpdatedAt. To undo changes, find the revision with list_page_history and pass its historyId to restore_page. Markdown bodies must not repeat the page title as a leading # heading. To comment on a sentence, pass create_comment a quote copied from get_page.',
+        : 'Docmost wiki access. Every page argument accepts a page id, slug id or page URL. Read a page with get_page before changing it. Compare two revisions with diff_page_versions. For small changes use replace_page_text with text copied exactly from get_page output. To rewrite, add to or remove the part of a page under one heading, use update_page with heading. To add rows to a table, use update_page with rows. For whole-body rewrites use update_page with operation replace and pass the updatedAt from your read as expectedUpdatedAt. To undo changes, find the revision with list_page_history and pass its historyId to restore_page. Markdown bodies must not repeat the page title as a leading # heading. In page Markdown and comments, @[Full Name] mentions one member. To comment on a sentence, pass create_comment a quote copied from get_page.',
     },
   );
   if (readOnly) {
@@ -508,21 +608,41 @@ const createServer = (): McpServer => {
     {
       title: 'Get the Docmost workspace',
       description:
-        'Returns the workspace with its member count, the account this server is signed in as with its email and role, and the spaces that account can see with the space ids the other tools take.',
+        'Returns the workspace with its member count, the account this server is signed in as with its email and role, and the spaces that account can see with the space ids the other tools take. Each space says whether this account is watching it, when the server supports space watches.',
       inputSchema: {},
       outputSchema: workspaceOutput,
       annotations: readOnlyAnnotations,
     },
     () =>
       runTool<typeof workspaceOutput>(async (client) => {
-        const [{ user, workspace }, spaces] = await Promise.all([client.getCurrentUser(), client.listSpaces()]);
+        const [{ user, workspace }, spaces, watchedSpaceIds] = await Promise.all([
+          client.getCurrentUser(),
+          client.listSpaces(),
+          client.listWatchedSpaceIds(),
+        ]);
+        const watched = watchedSpaceIds === undefined ? undefined : new Set(watchedSpaceIds);
         return {
           workspace: { id: workspace.id, name: workspace.name ?? null, memberCount: workspace.memberCount ?? null },
           account: { id: user.id, name: user.name ?? null, email: user.email ?? null, role: user.role ?? null },
-          spaces: spaces.items,
+          spaces: spaces.items.map((space) =>
+            watched === undefined ? space : { ...space, watching: watched.has(space.id) },
+          ),
           ...(spaces.complete ? {} : { note: `first ${MAX_LIST_ITEMS} spaces only; the rest were not fetched` }),
         };
       }),
+  );
+
+  server.registerTool(
+    'get_space',
+    {
+      title: 'Get a Docmost space',
+      description:
+        "Returns one space by id, with its description, visibility, member count, this account's role, whether this account is watching it, and its home page. Any member of the space can read it.",
+      inputSchema: { spaceId: z.string().min(1).describe('Space id from get_workspace.') },
+      outputSchema: spaceDetailsOutput,
+      annotations: readOnlyAnnotations,
+    },
+    ({ spaceId }) => runTool<typeof spaceDetailsOutput>((client) => client.getSpace(spaceId)),
   );
 
   server.registerTool(
@@ -530,7 +650,7 @@ const createServer = (): McpServer => {
     {
       title: 'List Docmost workspace members',
       description:
-        "Lists the workspace's active members with their names, emails and roles, sorted by name and paged by cursor, for finding the exact name an @[Full Name] mention in a comment needs.",
+        "Lists the workspace's active members with their names, emails and roles, sorted by name and paged by cursor, for finding the exact name an @[Full Name] mention in a page or a comment needs.",
       inputSchema: {
         query: z.string().min(1).optional().describe('Only members whose name or email contains this text.'),
         limit: listLimitSchema,
@@ -551,6 +671,187 @@ const createServer = (): McpServer => {
           })),
           nextCursor,
         };
+      }),
+  );
+
+  const notificationOutput = z.looseObject({
+    id: z.string(),
+    type: z.string(),
+    createdAt: z.string(),
+    readAt: z.string().nullable(),
+    actor: z.string().nullable(),
+    page: z
+      .looseObject({
+        id: z.string(),
+        title: z.string().nullable(),
+        slugId: z.string().nullable(),
+        url: z.string().nullable(),
+      })
+      .nullable(),
+    space: z
+      .looseObject({
+        id: z.string(),
+        name: z.string().nullable(),
+        slug: z.string().nullable(),
+      })
+      .nullable(),
+  });
+
+  const notificationListOutput = z.looseObject({
+    unreadCount: z.number(),
+    notifications: z.array(notificationOutput),
+    nextCursor: nextCursorOutput,
+  });
+
+  const markedNotificationsOutput = z.looseObject({ unreadCount: z.number() });
+
+  const watchOutput = z.looseObject({
+    pageId: z.string().optional(),
+    spaceId: z.string().optional(),
+    watching: z.boolean(),
+  });
+
+  server.registerTool(
+    'list_notifications',
+    {
+      title: 'List Docmost notifications',
+      description:
+        'Lists notifications for the signed-in account, newest first, with the number still unread. type direct is every notice except page updates, updates is page updates, and all, the default, is both.',
+      inputSchema: {
+        type: z.enum(['direct', 'updates', 'all']).optional().describe('Which inbox to read. Defaults to all.'),
+        limit: listLimitSchema,
+        cursor: cursorSchema,
+      },
+      outputSchema: notificationListOutput,
+      annotations: readOnlyAnnotations,
+    },
+    ({ type, limit, cursor }) =>
+      runTool<typeof notificationListOutput>((client) => client.listNotifications(type, limit ?? 20, cursor)),
+  );
+
+  server.registerTool(
+    'mark_notifications_read',
+    {
+      title: 'Mark Docmost notifications read',
+      description:
+        'Marks the given notifications read, or every notification when all is true, and returns how many are still unread.',
+      inputSchema: {
+        notificationIds: z
+          .array(z.string().min(1))
+          .min(1)
+          .optional()
+          .describe('Notification ids from list_notifications.'),
+        all: z.boolean().optional().describe('Mark every notification read.'),
+      },
+      outputSchema: markedNotificationsOutput,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    ({ notificationIds, all }) =>
+      runTool<typeof markedNotificationsOutput>(async (client) => {
+        if ((all === true) === (notificationIds !== undefined)) {
+          throw new Error('Pass notificationIds, or all: true, and not both.');
+        }
+        return client.markNotificationsRead({ notificationIds, all });
+      }),
+  );
+
+  server.registerTool(
+    'set_watch',
+    {
+      title: 'Watch or unwatch a Docmost page or space',
+      description:
+        'Starts or stops notifications for one page or one space. A page accepts an id, slug id or page URL. Watching a space needs permission to read the space settings.',
+      inputSchema: {
+        pageId: pageReferenceSchema.optional().describe('Page to watch or unwatch.'),
+        spaceId: z.string().min(1).optional().describe('Space id from get_workspace.'),
+        watching: z.boolean().describe('True to watch, false to stop watching.'),
+      },
+      outputSchema: watchOutput,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    ({ pageId, spaceId, watching }) =>
+      runTool<typeof watchOutput>(async (client) => {
+        if ((pageId === undefined) === (spaceId === undefined)) {
+          throw new Error('Pass pageId or spaceId, and not both.');
+        }
+        return client.setWatch({ pageId, spaceId, watching });
+      }),
+  );
+
+  const favoriteOutput = z.looseObject({
+    type: z.string(),
+    id: z.string().describe('Id of the favorited page, space or template.'),
+    title: z.string().nullable().describe('Page or template title; null for a space.'),
+    name: z.string().nullable().describe('Space name; null for a page or template.'),
+    slugId: z.string().nullable().describe('Page slug id; null for a space or template.'),
+    space: z
+      .looseObject({ id: z.string(), name: z.string().nullable() })
+      .nullable()
+      .describe('Space the favorite belongs to, or the space itself when the favorite is a space.'),
+    url: z.string().nullable(),
+  });
+
+  const favoriteListOutput = z.looseObject({
+    favorites: z.array(favoriteOutput),
+    nextCursor: nextCursorOutput,
+  });
+
+  const favoriteUpdateOutput = z.looseObject({
+    type: z.enum(['page', 'space']),
+    pageId: z.string().optional(),
+    spaceId: z.string().optional(),
+    favorite: z.boolean(),
+  });
+
+  const favoriteTypeSchema = z.enum(['page', 'space']);
+
+  server.registerTool(
+    'list_favorites',
+    {
+      title: 'List Docmost favorites',
+      description:
+        'Lists favorites for the signed-in account, newest first. type page or space limits the list; omit it for both, plus any template favorites Docmost returns. With type set, spaceId keeps favorites in that space. Docmost ignores spaceId when type is omitted. Needs Docmost 0.80 or newer.',
+      inputSchema: {
+        type: favoriteTypeSchema.optional().describe('Favorite kind to list. Omit for every kind.'),
+        spaceId: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Space id from get_workspace. Applied by Docmost only when type is set.'),
+        limit: listLimitSchema,
+        cursor: cursorSchema,
+      },
+      outputSchema: favoriteListOutput,
+      annotations: readOnlyAnnotations,
+    },
+    ({ type, spaceId, limit, cursor }) =>
+      runTool<typeof favoriteListOutput>((client) => client.listFavorites(type, spaceId, limit ?? 20, cursor)),
+  );
+
+  server.registerTool(
+    'update_favorite',
+    {
+      title: 'Add or remove a Docmost favorite',
+      description:
+        'Adds or removes one favorite for the signed-in account. type page takes pageId, a page id, slug id or page URL; type space takes spaceId. favorite true adds it and false removes it. Adding a favorite that already exists, or removing one that does not, succeeds and changes nothing. Needs Docmost 0.80 or newer.',
+      inputSchema: {
+        type: favoriteTypeSchema.describe('page or space.'),
+        pageId: pageReferenceSchema.optional().describe('Page to favorite or unfavorite. Required when type is page.'),
+        spaceId: z.string().min(1).optional().describe('Space id from get_workspace. Required when type is space.'),
+        favorite: z.boolean().describe('True to add the favorite, false to remove it.'),
+      },
+      outputSchema: favoriteUpdateOutput,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    ({ type, pageId, spaceId, favorite }) =>
+      runTool<typeof favoriteUpdateOutput>((client) => {
+        if (type === 'page' && (pageId === undefined || spaceId !== undefined)) {
+          throw new Error('A page favorite takes pageId and not spaceId.');
+        }
+        if (type === 'space' && (spaceId === undefined || pageId !== undefined)) {
+          throw new Error('A space favorite takes spaceId and not pageId.');
+        }
+        return client.updateFavorite({ type, pageId, spaceId, favorite });
       }),
   );
 
@@ -601,32 +902,36 @@ const createServer = (): McpServer => {
     {
       title: 'List Docmost pages',
       description:
-        'Browses the page tree, listing the top-level pages of a space or the direct children of a page in sidebar order, all at once up to 1000, with whether each has children; to search, filter by label or see recent pages, use find_pages.',
+        'Browses the page tree, listing the top-level pages of a space or the direct children of a page in sidebar order, all at once up to 1000, with whether each has children. With depth, nests that many levels under children; Docmost returns one level per request. To search, filter by label or see recent pages, use find_pages.',
       inputSchema: {
         spaceId: z.string().optional().describe('Space id from get_workspace; lists the root pages of that space.'),
         parentPageId: pageReferenceSchema.optional().describe('Lists the direct children of this page instead.'),
+        depth: z
+          .number()
+          .int()
+          .min(1)
+          .max(8)
+          .optional()
+          .describe(
+            'Levels of the tree to return, counting this level as 1. Defaults to 1, the direct pages only. Deeper levels are nested under children, and the whole tree still stops at 1000 pages.',
+          ),
       },
       outputSchema: pageListOutput,
       annotations: readOnlyAnnotations,
     },
-    ({ spaceId, parentPageId }) =>
+    ({ spaceId, parentPageId, depth }) =>
       runTool<typeof pageListOutput>(
         async (client) => {
           if (!spaceId && !parentPageId) {
             throw new Error('Provide spaceId or parentPageId; find_pages lists recently updated pages.');
           }
-          const { items, complete } = await client.listChildPages(
-            parentPageId ? { parentPageId } : { spaceId: spaceId ?? '' },
-          );
+          const target = parentPageId ? { parentPageId } : { spaceId: spaceId ?? '' };
+          const { items, complete } =
+            depth === undefined || depth === 1
+              ? await client.listChildPages(target)
+              : await client.listPageTree(target, depth);
           return {
-            pages: items.map((page) => ({
-              id: page.id,
-              slugId: page.slugId,
-              title: page.title,
-              hasChildren: page.hasChildren ?? false,
-              url: client.pageUrl(page.slugId),
-              updatedAt: page.updatedAt ?? null,
-            })),
+            pages: items.map((page) => summarizeTreePage(client, page)),
             ...(complete ? {} : { note: `first ${MAX_LIST_ITEMS} pages only; the rest were not fetched` }),
           };
         },
@@ -840,6 +1145,52 @@ const createServer = (): McpServer => {
   );
 
   server.registerTool(
+    'diff_page_versions',
+    {
+      title: 'Diff two Docmost page versions',
+      description:
+        'Compares two saved revisions of a page, or one revision with the current page, as a line-by-line unified diff of their Markdown. Omit toHistoryId to compare fromHistoryId with the page as it is now. The diff follows the Markdown rendering, so a change Markdown cannot show, such as colour or a comment highlight, may be absent.',
+      inputSchema: {
+        pageId: pageReferenceSchema,
+        fromHistoryId: z.string().min(1).describe('Revision id from list_page_history; the older side of the diff.'),
+        toHistoryId: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Revision id to compare against. Omit it to compare with the page's current body."),
+        context: z
+          .number()
+          .int()
+          .min(0)
+          .max(10)
+          .optional()
+          .describe('Unchanged lines to keep around each change. Defaults to 3.'),
+        maxLines: z
+          .number()
+          .int()
+          .min(1)
+          .max(2000)
+          .optional()
+          .describe('Maximum lines of diff text to return. Defaults to 400.'),
+      },
+      outputSchema: diffPageVersionsOutput,
+      annotations: readOnlyAnnotations,
+    },
+    ({ pageId, fromHistoryId, toHistoryId, context, maxLines }) =>
+      runTool<typeof diffPageVersionsOutput>(
+        (client) =>
+          client.diffPageVersions({
+            pageId,
+            fromHistoryId,
+            toHistoryId,
+            context: context ?? 3,
+            maxLines: maxLines ?? 400,
+          }),
+        ({ diff, ...header }) => `${toJson(header)}\n\n---\n\n${diff}`,
+      ),
+  );
+
+  server.registerTool(
     'list_page_links',
     {
       title: 'List Docmost page links',
@@ -868,23 +1219,38 @@ const createServer = (): McpServer => {
     {
       title: 'Create a Docmost page',
       description:
-        'Creates a page from Markdown at the root of a space or under a parent page, and returns its id and URL; titles need not be unique, so an existing page with the same title is left alone.',
+        'Creates a page from Markdown at the root of a space or under a parent page, and returns its id and URL; titles need not be unique, so an existing page with the same title is left alone. beforePageId or afterPageId places it next to that sibling instead of at the end.',
       inputSchema: {
         title: z.string().min(1).describe('Page title.'),
-        markdown: z.string().describe('Page body in Markdown; do not repeat the title as a leading # heading.'),
+        markdown: z
+          .string()
+          .describe(
+            'Page body in Markdown; do not repeat the title as a leading # heading. @[Full Name] mentions the one member with that name.',
+          ),
         spaceId: z.string().optional().describe('Space id from get_workspace; optional when parentPageId is given.'),
         parentPageId: pageReferenceSchema
           .optional()
           .describe('Create the page under this page instead of at the space root.'),
         icon: z.string().optional().describe('Optional emoji shown next to the title.'),
+        beforePageId: beforePageSchema,
+        afterPageId: afterPageSchema,
       },
-      outputSchema: pageOutput,
+      outputSchema: createdPageOutput,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    ({ title, markdown, spaceId, parentPageId, icon }) =>
-      runTool<typeof pageOutput>(async (client) =>
-        summarizePage(client, await client.createPage({ title, markdown, spaceId, parentPageId, icon })),
-      ),
+    ({ title, markdown, spaceId, parentPageId, icon, beforePageId, afterPageId }) =>
+      runTool<typeof createdPageOutput>(async (client) => {
+        const { placementFailed, ...page } = await client.createPage({
+          title,
+          markdown,
+          spaceId,
+          parentPageId,
+          icon,
+          beforePageId,
+          afterPageId,
+        });
+        return { ...summarizePage(client, page), ...(placementFailed === undefined ? {} : { placementFailed }) };
+      }),
   );
 
   server.registerTool(
@@ -892,7 +1258,7 @@ const createServer = (): McpServer => {
     {
       title: 'Update a Docmost page',
       description:
-        'Writes Markdown to a page, replacing, appending to or prepending to the whole body or, with heading, only the part under that heading, which can also be deleted, and can rename the page, change its icon, with rows add rows to a table while keeping the rest of the page as it is, or in a call of their own add and remove labels; a whole-body replace is refused on pages holding content Markdown cannot carry, such as mentions or comments.',
+        'Writes Markdown to a page, replacing, appending to or prepending to the whole body or, with heading, only the part under that heading, which can also be deleted, and can rename the page, change its icon, with rows add rows to a table while keeping the rest of the page as it is, or in a call of their own add and remove labels. @[Full Name] mentions the one member with that name. A whole-body replace is refused on pages holding content Markdown cannot carry, such as comments or mentions of pages.',
       inputSchema: {
         pageId: pageReferenceSchema,
         markdown: z
@@ -900,7 +1266,7 @@ const createServer = (): McpServer => {
           .min(1)
           .optional()
           .describe(
-            'New Markdown content; omit to change only the title or icon. Under a heading it may hold headings, paragraphs, lists, task lists, code blocks, quotes and rules, with bold, italic, strikethrough, code and links.',
+            'New Markdown content; omit to change only the title or icon. @[Full Name] mentions the one member with that name. Under a heading it may hold headings, paragraphs, lists, task lists, code blocks, quotes and rules, with bold, italic, strikethrough, code and links.',
           ),
         operation: z
           .enum(['replace', 'append', 'prepend', 'delete'])
@@ -1033,7 +1399,7 @@ const createServer = (): McpServer => {
     {
       title: 'Replace text in a Docmost page',
       description:
-        'Replaces an exact piece of text in a page, changing plain text in the live document so it merges with anyone editing and keeps comments, mentions and formatting, with Docmost saving it within 45 seconds, and rewriting the whole body from Markdown only when the change needs Markdown.',
+        'Replaces an exact piece of text in a page, changing plain text in the live document so it merges with anyone editing and keeps comments, mentions and formatting, with Docmost saving it within 45 seconds, and rewriting the whole body from Markdown only when the change needs Markdown. The replacement may contain @[Full Name] mentions.',
       inputSchema: {
         pageId: pageReferenceSchema,
         oldText: z
@@ -1063,7 +1429,7 @@ const createServer = (): McpServer => {
     {
       title: 'Move or copy a Docmost page',
       description:
-        'Moves a page and its subpages under another page or to the root of a space, including into another space, placing it last among its new siblings, or with copy copies them there without their comments.',
+        'Moves a page and its subpages under another page or to the root of a space, including into another space, placing it last among its new siblings, or with beforePageId or afterPageId next to that sibling. With neither parent nor space, those reorder it where it already is. With copy, copies them there without their comments.',
       inputSchema: {
         pageId: pageReferenceSchema,
         parentPageId: pageReferenceSchema
@@ -1075,6 +1441,8 @@ const createServer = (): McpServer => {
           .describe(
             "Space id from get_workspace; without parentPageId, moves or copies the page to the end of this space's root pages.",
           ),
+        beforePageId: beforePageSchema,
+        afterPageId: afterPageSchema,
         copy: z
           .boolean()
           .optional()
@@ -1085,16 +1453,25 @@ const createServer = (): McpServer => {
       outputSchema: movedPageOutput,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    ({ pageId, parentPageId, spaceId, copy }) =>
+    ({ pageId, parentPageId, spaceId, beforePageId, afterPageId, copy }) =>
       runTool<typeof movedPageOutput>(async (client) => {
         if (copy) {
-          const { page, ...result } = await client.duplicatePage({ pageId, parentPageId, spaceId });
+          const { page, ...result } = await client.duplicatePage({
+            pageId,
+            parentPageId,
+            spaceId,
+            beforePageId,
+            afterPageId,
+          });
           return { ...summarizePage(client, page), ...result };
         }
-        if (!parentPageId && !spaceId) {
+        if (!parentPageId && !spaceId && beforePageId === undefined && afterPageId === undefined) {
           throw new Error('Provide parentPageId or spaceId.');
         }
-        return summarizePage(client, await client.movePage({ pageId, parentPageId, spaceId }));
+        return summarizePage(
+          client,
+          await client.movePage({ pageId, parentPageId, spaceId, beforePageId, afterPageId }),
+        );
       }),
   );
 

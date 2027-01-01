@@ -18,11 +18,11 @@ const guide = () =>
   doc(
     paragraph(text('Intro.')),
     heading(2, 'Setup'),
-    paragraph(text('Install', [commentMark('comment-1')]), text(' it.')),
+    paragraph(text('Install it.')),
     heading(3, 'From a clone'),
     paragraph(text('Clone it.')),
     heading(2, 'Usage'),
-    paragraph(text('Use it.')),
+    paragraph(text('Use it.', [commentMark('comment-1')])),
   );
 
 const harness = async (t: TestContext, mode: Mode, json: EditorNode = guide()) => {
@@ -46,7 +46,19 @@ const checkPath = (mode: Mode, docmost: FakeDocmost, summary: { liveMerge: boole
 
 for (const mode of MODES) {
   test(`[${mode}] replace swaps a section's content, subsections included, and keeps the rest`, async (t) => {
-    const { docmost, edit, saved } = await harness(t, mode);
+    const { docmost, edit, saved } = await harness(
+      t,
+      mode,
+      doc(
+        paragraph(text('Intro.')),
+        heading(2, 'Setup'),
+        paragraph(text('Install it.')),
+        heading(3, 'From a clone'),
+        paragraph(text('Clone it.')),
+        heading(2, 'Usage'),
+        paragraph(text('Use it.')),
+      ),
+    );
     const { summary, text: output } = await edit({
       heading: '## setup',
       operation: 'replace',
@@ -56,7 +68,7 @@ for (const mode of MODES) {
     checkPath(mode, docmost, summary);
     assert.deepEqual(
       [summary.section, summary.blocksRemoved, summary.blocksAdded, summary.commentHighlightsRemoved],
-      ['Setup', 3, 2, 1],
+      ['Setup', 3, 2, 0],
     );
     assert.deepEqual(
       saved(),
@@ -90,12 +102,12 @@ for (const mode of MODES) {
         paragraph(text('Intro.')),
         heading(2, 'Setup'),
         paragraph(text('First.')),
-        paragraph(text('Install', [commentMark('comment-1')]), text(' it.')),
+        paragraph(text('Install it.')),
         heading(3, 'From a clone'),
         paragraph(text('Clone it.')),
         paragraph(text('Last.')),
         heading(2, 'Usage'),
-        paragraph(text('Use it.')),
+        paragraph(text('Use it.', [commentMark('comment-1')])),
       ),
     );
   });
@@ -109,9 +121,9 @@ for (const mode of MODES) {
       doc(
         paragraph(text('Intro.')),
         heading(2, 'Setup'),
-        paragraph(text('Install', [commentMark('comment-1')]), text(' it.')),
+        paragraph(text('Install it.')),
         heading(2, 'Usage'),
-        paragraph(text('Use it.')),
+        paragraph(text('Use it.', [commentMark('comment-1')])),
       ),
     );
   });
@@ -226,7 +238,7 @@ test('typing someone has not saved yet survives a section replace', async (t) =>
       heading(2, 'Setup'),
       paragraph(text('Run it.')),
       heading(2, 'Usage'),
-      paragraph(text('Use it.')),
+      paragraph(text('Use it.', [commentMark('comment-1')])),
       paragraph(text('Typed but not saved.')),
     ),
   );
@@ -291,3 +303,24 @@ test('delete needs a heading, and a section edit with a title or icon is refused
   assert.deepEqual(docmost.writes(), []);
   assert.equal(docmost.page('p1')?.title, 'Page p1');
 });
+
+for (const mode of MODES) {
+  test(`[${mode}] a section edit keeps comment threads but is refused when it would delete an unsupported block`, async (t) => {
+    const { edit } = await harness(t, mode, guide());
+    const { summary } = await edit({ heading: 'Usage', operation: 'replace', markdown: 'Fresh.' });
+    assert.equal(summary.commentHighlightsRemoved, 1);
+
+    const diagram = doc(
+      heading(2, 'Diagrams'),
+      { type: 'drawio', attrs: { src: '/files/flow.drawio.svg' } },
+      heading(2, 'After'),
+      paragraph(text('Kept.')),
+    );
+    const guarded = await harness(t, mode, diagram);
+    const removed = await guarded.edit({ heading: 'Diagrams', operation: 'delete' });
+    assert.equal(removed.isError, true);
+    assert.match(removed.text, /content Markdown cannot carry \(drawio\)/);
+    assert.deepEqual(guarded.saved(), diagram);
+    assert.deepEqual(guarded.docmost.writes(), []);
+  });
+}

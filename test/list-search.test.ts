@@ -28,6 +28,47 @@ test('list_pages returns root pages with updatedAt, and the children of a page',
   );
 });
 
+test('list_pages with depth nests the sidebar that many levels and stops at the cap', async (t) => {
+  const { docmost, server } = await startHarness(t, [
+    makePage({ id: 'root' }),
+    makePage({ id: 'child', parentPageId: 'root' }),
+    makePage({ id: 'grand', parentPageId: 'child' }),
+    makePage({ id: 'great', parentPageId: 'grand' }),
+    makePage({ id: 'leaf' }),
+  ]);
+
+  const tree = JSON.parse((await server.call('list_pages', { spaceId: SPACE_ID, depth: 3 })).text);
+  assert.deepEqual(
+    tree.map((page: { id: string; children: { id: string; children: { id: string; hasChildren: boolean }[] }[] }) => ({
+      id: page.id,
+      children: page.children.map((child) => ({
+        id: child.id,
+        children: child.children.map((grand) => ({ id: grand.id, hasChildren: grand.hasChildren })),
+      })),
+    })),
+    [
+      { id: 'root', children: [{ id: 'child', children: [{ id: 'grand', hasChildren: true }] }] },
+      { id: 'leaf', children: [] },
+    ],
+  );
+  assert.equal(tree[0].children[0].children[0].children, undefined);
+  assert.deepEqual(
+    docmost.requests
+      .filter((request) => request.endpoint === '/pages/sidebar-pages')
+      .map((request) => request.body.pageId),
+    [undefined, 'root', 'child'],
+  );
+
+  const capped = await startHarness(t, [...manyPages(1000), makePage({ id: 'hidden', parentPageId: 'p1' })]);
+  const cappedResult = await capped.server.call('list_pages', { spaceId: SPACE_ID, depth: 2 });
+  const [json, note] = cappedResult.text.split('\n\n[');
+  const pages = JSON.parse(json ?? '');
+  assert.equal(pages.length, 1000);
+  assert.deepEqual(pages[0].children, []);
+  assert.equal(pages[0].hasChildren, true);
+  assert.equal(note, 'first 1000 pages only; the rest were not fetched]');
+});
+
 test('list_pages reports updatedAt as null when Docmost does not return it', async (t) => {
   const { server } = await startHarness(t, [makePage({ id: 'root' })], { sidebarWithoutUpdatedAt: true });
 
@@ -58,6 +99,48 @@ test('list_pages never returns more than the cap, even from a batch larger than 
   assert.equal(note, 'first 1000 pages only; the rest were not fetched]');
 });
 
+test('get_space returns one space with its role and home page', async (t) => {
+  const { docmost, server } = await startHarness(t, [makePage({ id: 'home', title: 'Start here' })], {
+    spaces: [
+      {
+        id: SPACE_ID,
+        name: 'General',
+        slug: 'general',
+        description: 'Company wiki',
+        visibility: 'private',
+        memberCount: 4,
+        role: 'writer',
+        homePage: { id: 'home', slugId: 'Shome', title: 'Start here', icon: '🏠' },
+      },
+    ],
+  });
+
+  const result = await server.call('get_space', { spaceId: SPACE_ID });
+  assert.equal(result.isError, false, result.text);
+  assert.deepEqual(JSON.parse(result.text), {
+    id: SPACE_ID,
+    name: 'General',
+    slug: 'general',
+    description: 'Company wiki',
+    visibility: 'private',
+    memberCount: 4,
+    role: 'writer',
+    watching: false,
+    homePage: {
+      id: 'home',
+      slugId: 'Shome',
+      title: 'Start here',
+      icon: '🏠',
+      url: `${docmost.url}/p/Shome`,
+    },
+  });
+  assert.deepEqual(result.structured, JSON.parse(result.text));
+
+  const missing = await server.call('get_space', { spaceId: 'missing' });
+  assert.equal(missing.isError, true);
+  assert.match(missing.text, /Space not found/);
+});
+
 test('get_workspace lists every space, and says when it stopped at the item cap', async (t) => {
   const spaces = Array.from({ length: 1001 }, (_, index) => ({
     id: `s${index}`,
@@ -72,7 +155,7 @@ test('get_workspace lists every space, and says when it stopped at the item cap'
 
   const { server: smallServer } = await startHarness(t, []);
   const small = JSON.parse((await smallServer.call('get_workspace')).text);
-  assert.deepEqual(small.spaces, [{ id: SPACE_ID, name: 'General', slug: 'general' }]);
+  assert.deepEqual(small.spaces, [{ id: SPACE_ID, name: 'General', slug: 'general', watching: false }]);
   assert.equal(small.note, undefined);
 });
 
