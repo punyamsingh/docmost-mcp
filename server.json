@@ -27,13 +27,13 @@
         },
         {
           "name": "DOCMOST_EMAIL",
-          "description": "Email of the Docmost account to log in with (an account without MFA)",
-          "isRequired": true
+          "description": "Email of the Docmost account to log in with (an account without MFA). Required unless DOCMOST_AUTH_TOKEN is set",
+          "isRequired": false
         },
         {
           "name": "DOCMOST_PASSWORD",
-          "description": "Password of that Docmost account",
-          "isRequired": true,
+          "description": "Password of that Docmost account. Required unless DOCMOST_AUTH_TOKEN is set",
+          "isRequired": false,
           "isSecret": true
         },
         {
@@ -58,23 +58,6 @@
           "description": "Seconds to wait for a .zip or folder import before returning its task id if it is still running. Defaults to 120",
           "isRequired": false,
           "format": "number"
-        },
-        {
-          "name": "DOCMOST_MCP_PORT",
-          "description": "Port for Streamable HTTP. Setting this, or passing --http, serves HTTP instead of stdio. Defaults to 3000",
-          "isRequired": false,
-          "format": "number"
-        },
-        {
-          "name": "DOCMOST_MCP_HOST",
-          "description": "Bind address for Streamable HTTP. Defaults to 127.0.0.1. A host that is not loopback requires DOCMOST_MCP_TOKEN",
-          "isRequired": false
-        },
-        {
-          "name": "DOCMOST_MCP_TOKEN",
-          "description": "Bearer token clients must send as Authorization when Streamable HTTP is on. Required to bind to a host that is not loopback",
-          "isRequired": false,
-          "isSecret": true
         },
         {
           "name": "XDG_CACHE_HOME",
