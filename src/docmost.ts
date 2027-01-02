@@ -3216,7 +3216,9 @@ export const createDocmostClient = (config: DocmostConfig) => {
         live.close();
       }
       if (spliced) {
-        return getPage(pageId);
+        // Docmost saves the live document a little later, so the time read now is already old, as after any live
+        // edit: passed back as expectedUpdatedAt it would refuse the caller's next write.
+        return { ...(await getPage(pageId)), updatedAt: null };
       }
     }
     if (!rewrite) {
