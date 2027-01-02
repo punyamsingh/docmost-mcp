@@ -673,10 +673,119 @@ test('text saved without its mentions comes back with the page and what was left
       docmost.failEndpoint('/pages/info', 500, 'Docmost is restarting');
     }
   });
-  const appended = resultOf(await server.call('update_page', { pageId: 'p1', markdown, operation: 'append' }));
-  assert.equal(appended.id, 'p1');
-  assert.match(appended.mentionsFailed, /^The text was saved to page p1, but its mentions were not made: /);
+  const replaced = resultOf(await server.call('update_page', { pageId: 'p1', markdown, operation: 'replace' }));
+  assert.equal(replaced.id, 'p1');
+  assert.match(replaced.mentionsFailed, /^The text was saved to page p1, but its mentions were not made: /);
+  assert.match(
+    replaced.mentionsFailed,
+    /on a page whose body update_page refuses to rewrite, put each mention in by hand/,
+  );
+});
+
+test('an append that needs the live document for its mention is refused when it cannot be opened', async (t) => {
+  const { docmost, server } = await startHarness(t, [makePage({ id: 'p1', markdown: 'Intro.' })], {
+    members: [PRIYA],
+    collabUrl: await closedPortUrl(),
+  });
+
+  for (const operation of ['append', 'prepend']) {
+    refusal(
+      await server.call('update_page', { pageId: 'p1', markdown: `${TABLE}\n\nAsk @[Priya Sharma].`, operation }),
+      new RegExp(
+        `^Refused: this text mentions a member next to Markdown that only Docmost's own parser reads.* On ${operation} the mention is then made through the page's live document, which could not be opened \\(.+\\)\\. Nothing changed\\.`,
+      ),
+    );
+  }
+  assert.equal(docmost.writes().length, 0);
+
+  // Without the table the mention goes in as a node, which needs no second step.
+  resultOf(await server.call('update_page', { pageId: 'p1', markdown: 'Ask @[Priya Sharma].', operation: 'append' }));
+  assert.equal(mentionsIn(docmost.page('p1')?.json).length, 1);
+});
+
+test('an append is never followed by a rewrite of the whole page to make its mention', async (t) => {
+  const { docmost, server } = await startHarness(t, [makePage({ id: 'p1', markdown: 'Intro.' })], { members: [PRIYA] });
+  docmost.setCollabMode('staleLoad');
+
+  const appended = resultOf(
+    await server.call('update_page', {
+      pageId: 'p1',
+      markdown: `${TABLE}\n\nAsk @[Priya Sharma].`,
+      operation: 'append',
+    }),
+  );
+  assert.match(
+    appended.mentionsFailed,
+    /^The text was saved to page p1, but its mentions were not made: the live document did not hold the text that was just written\. /,
+  );
   assert.equal(docmost.writes().filter((write) => write.body.operation === 'append').length, 1);
+  assert.equal(docmost.writes().filter((write) => write.body.operation === 'replace').length, 0);
+});
+
+test('a rewrite Docmost answers without applying is reported, not counted as done', async (t) => {
+  const { docmost, server } = await startHarness(t, [], { members: [PRIYA], collabUrl: await closedPortUrl() });
+  docmost.dropContentUpdates();
+
+  const created = resultOf(
+    await server.call('create_page', {
+      title: 'Plan',
+      markdown: `${TABLE}\n\nAsk @[Priya Sharma].`,
+      spaceId: SPACE_ID,
+    }),
+  );
+  assert.match(
+    created.mentionsFailed,
+    /its mentions were not made: Docmost answered the rewrite, but the saved page still holds the placeholders\. /,
+  );
+  assert.equal(JSON.stringify(docmost.page(created.id)?.json).includes('\uE000'), true);
+});
+
+test('an escaped \\@[ and an "@" before a link are text, and neither is looked up', async (t) => {
+  const { docmost, server } = await startHarness(t, [makePage({ id: 'p1', markdown: 'Intro.' })], {
+    members: [PRIYA, { id: 'user-3', name: 'hubber' }],
+  });
+  const searches = () => docmost.requests.filter((entry) => entry.endpoint === '/search/suggest').length;
+
+  const literal = [
+    'Write \\@[Nobody Here] for a mention, like \\@[Priya Sharma].',
+    'Thanks @[hubber](https://example.test/hubber) and @[nobody](https://example.test/nobody) and @[x][ref].',
+  ].join('\n\n');
+  const created = resultOf(await server.call('create_page', { title: 'Notes', markdown: literal, spaceId: SPACE_ID }));
+  assert.equal(mentionsIn(docmost.page(created.id)?.json).length, 0);
+  resultOf(await server.call('update_page', { pageId: 'p1', markdown: literal, operation: 'append' }));
+  resultOf(await server.call('update_page', { pageId: 'p1', markdown: literal, operation: 'replace' }));
+  assert.equal(mentionsIn(docmost.page('p1')?.json).length, 0);
+  assert.equal(searches(), 0);
+
+  // The same on both ways a mention is written: as a node, and as a token for Docmost's own parser.
+  for (const markdown of [
+    'Ask @[Priya Sharma], written \\@[Priya Sharma].',
+    `${TABLE}\n\nAsk @[Priya Sharma], written \\@[Priya Sharma].`,
+  ]) {
+    const page = resultOf(await server.call('create_page', { title: 'Mixed', markdown, spaceId: SPACE_ID }));
+    assert.equal(page.mentionsFailed, undefined);
+    docmost.saveLive(page.id);
+    const saved = docmost.page(page.id)?.json;
+    assert.equal(mentionsIn(saved).length, 1, markdown);
+    assert.equal(JSON.stringify(saved).split('@[Priya Sharma]').length - 1, 1, markdown);
+  }
+
+  refusal(
+    await server.call('create_page', { title: 'Plan', markdown: 'Hi @[Nobody]', spaceId: SPACE_ID }),
+    /no member is named "Nobody"\. Nothing was created\. To write "@\[" as text and not as a mention, put a backslash before the "@" or put it in code\.$/,
+  );
+});
+
+test('a name typed with combining accents finds the member stored with composed letters', async (t) => {
+  const { docmost, server } = await startHarness(t, [], { members: [{ id: 'user-5', name: 'Jos\u00e9 Ni\u00f1o' }] });
+
+  const created = resultOf(
+    await server.call('create_page', { title: 'Plan', markdown: 'Ask @[Jose\u0301 Nin\u0303o].', spaceId: SPACE_ID }),
+  );
+  assert.deepEqual(
+    mentionsIn(docmost.page(created.id)?.json).map((node) => node.attrs?.entityId),
+    ['user-5'],
+  );
 });
 
 test('a member name that reads as Markdown is still made a mention by the Docmost parser', async (t) => {

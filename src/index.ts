@@ -648,12 +648,14 @@ const createServer = (): McpServer => {
           client.listSpaces(),
           client.listWatchedSpaceIds(),
         ]);
-        const watched = watchedSpaceIds === undefined ? undefined : new Set(watchedSpaceIds);
+        const watched = watchedSpaceIds === undefined ? undefined : new Set(watchedSpaceIds.ids);
+        // A watched list Docmost cut short cannot say a space is not watched, so such a space gets no answer.
+        const watchKnown = (spaceId: string) => watched?.has(spaceId) === true || watchedSpaceIds?.complete === true;
         return {
           workspace: { id: workspace.id, name: workspace.name ?? null, memberCount: workspace.memberCount ?? null },
           account: { id: user.id, name: user.name ?? null, email: user.email ?? null, role: user.role ?? null },
           spaces: spaces.items.map((space) =>
-            watched === undefined ? space : { ...space, watching: watched.has(space.id) },
+            watched === undefined || !watchKnown(space.id) ? space : { ...space, watching: watched.has(space.id) },
           ),
           ...(spaces.complete ? {} : { note: `first ${MAX_LIST_ITEMS} spaces only; the rest were not fetched` }),
         };

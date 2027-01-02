@@ -49,6 +49,12 @@ export const loadConfig = ({ http }: { http: boolean }): DocmostConfig => {
   loadEnvFile();
 
   const tokenSetting = process.env.DOCMOST_AUTH_TOKEN?.trim().replace(/^authToken=/, '') || undefined;
+  // A token with such a character cannot be sent as a header, and the error for that would quote it to the model.
+  if (tokenSetting !== undefined && /[^\x21-\x7e]/.test(tokenSetting)) {
+    throw new Error(
+      'DOCMOST_AUTH_TOKEN holds a space, a line break or another character that a session token never has. Copy the value of the authToken cookie again.',
+    );
+  }
   const hasPassword = Boolean(process.env.DOCMOST_EMAIL && process.env.DOCMOST_PASSWORD);
   if (tokenSetting !== undefined && hasPassword) {
     console.error('DOCMOST_AUTH_TOKEN is ignored because DOCMOST_EMAIL and DOCMOST_PASSWORD are set.');

@@ -268,23 +268,39 @@ const paddingForJitter = (orderKey: string, upper?: string): number => {
   return needed;
 };
 
-const jitteredKeyBetween = (lower: string | undefined, upper: string | undefined, shift: number): string => {
-  const key = keyBetween(lower, upper);
-  const padding = paddingForJitter(key, upper);
-  return addKeys(padding > 0 ? key + ZERO.repeat(padding) : key, encodeToCharset(shift));
+const MAX_POSITION_LENGTH = 12;
+
+const positionFault = (key: string, lower?: string, upper?: string): string | undefined => {
+  if (key.length < 5 || key.length > MAX_POSITION_LENGTH) {
+    return `Generated position "${key}" is ${key.length} characters; Docmost requires 5 to ${MAX_POSITION_LENGTH}.`;
+  }
+  if (lower !== undefined && key <= lower) {
+    return `Generated position "${key}" does not sort after "${lower}".`;
+  }
+  if (upper !== undefined && key >= upper) {
+    return `Generated position "${key}" does not sort before "${upper}".`;
+  }
+  return undefined;
 };
 
 // shift is fixed in tests. Callers omit it so each key gets a fresh jitter.
 export const positionBetween = (lower?: string, upper?: string, shift = randomInt(JITTER_RANGE)): string => {
-  const key = jitteredKeyBetween(lower, upper, shift);
-  if (key.length < 5 || key.length > 12) {
-    throw new Error(`Generated position "${key}" is ${key.length} characters; Docmost requires 5 to 12.`);
+  const key = keyBetween(lower, upper);
+  const padding = paddingForJitter(key, upper);
+  // The jitter is added below the key's last character, on zeros that make room for it. Where the siblings are packed
+  // so close that the key with all its room is too long, less room is tried, and last the key with no jitter at all:
+  // a key that sorts in place and fits is better than refusing to place the page.
+  let fault: string | undefined;
+  for (let room = padding; room >= 0; room -= 1) {
+    const jittered = addKeys(room > 0 ? key + ZERO.repeat(room) : key, encodeToCharset(shift));
+    const jitterFault = positionFault(jittered, lower, upper);
+    if (jitterFault === undefined) {
+      return jittered;
+    }
+    fault ??= jitterFault;
   }
-  if (lower !== undefined && key <= lower) {
-    throw new Error(`Generated position "${key}" does not sort after "${lower}".`);
+  if (positionFault(key, lower, upper) === undefined) {
+    return key;
   }
-  if (upper !== undefined && key >= upper) {
-    throw new Error(`Generated position "${key}" does not sort before "${upper}".`);
-  }
-  return key;
+  throw new Error(fault ?? `No position fits between "${lower}" and "${upper}".`);
 };

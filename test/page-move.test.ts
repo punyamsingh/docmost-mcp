@@ -303,16 +303,71 @@ test('a move needs a destination, and a parent outside the given space is refuse
   assert.deepEqual(pageMoveRequests(docmost.requests), []);
 });
 
-test("Docmost's refusal to move a page under its own subpage is reported", async (t) => {
+test('a move under the page itself or one of its subpages is refused before Docmost is asked', async (t) => {
+  // Docmost before 0.96 accepts such a move, and the subtree then drops out of the sidebar.
   const { docmost, server } = await startHarness(t, [
-    makePage({ id: 'p1', position: 'a0abc' }),
-    makePage({ id: 'c1', parentPageId: 'p1', position: 'a0abc' }),
+    makePage({ id: 'p1', title: 'Top', position: 'a0abc' }),
+    makePage({ id: 'c1', title: 'Child', parentPageId: 'p1', position: 'a0abc' }),
+    makePage({ id: 'g1', title: 'Grandchild', parentPageId: 'c1', position: 'a0abc' }),
   ]);
 
+  for (const parentPageId of ['c1', 'g1']) {
+    const result = await server.call('move_page', { pageId: 'p1', parentPageId });
+    assert.equal(result.isError, true, parentPageId);
+    assert.match(
+      result.text,
+      /^Refused: .+ is a subpage of Top, and a page cannot be moved under itself\. Nothing changed\.$/,
+    );
+  }
+  const own = await server.call('move_page', { pageId: 'p1', parentPageId: 'p1' });
+  assert.match(
+    own.text,
+    /^Refused: Top is the page itself, and a page cannot be moved under itself\. Nothing changed\.$/,
+  );
+  assert.deepEqual(pageMoveRequests(docmost.requests), []);
+  assert.equal(docmost.page('p1')?.parentPageId, null);
+
+  // Where the pages above the parent cannot be read, Docmost's own answer is passed on.
+  docmost.removeEndpoints('/pages/breadcrumbs');
   const result = await server.call('move_page', { pageId: 'p1', parentPageId: 'c1' });
   assert.equal(result.isError, true);
   assert.match(result.text, /A page cannot be moved under its descendant/);
   assert.equal(docmost.page('p1')?.parentPageId, null);
+});
+
+test('a page that was created or moved is returned also when reading it back fails', async (t) => {
+  const { docmost, server } = await startHarness(t, [
+    makePage({ id: 'a', position: 'a0aaa' }),
+    makePage({ id: 'b', position: 'a1aaa' }),
+    makePage({ id: 'q1', spaceId: OTHER_SPACE_ID, position: 'a0abc' }),
+  ]);
+  // An error here would read as if nothing was written, and the caller would create the page a second time.
+  docmost.onRequest((request) => {
+    if (request.endpoint === '/pages/move') {
+      docmost.failEndpoint('/pages/info', 500, 'Docmost is restarting');
+    }
+  });
+
+  const created = await server.call('create_page', {
+    title: 'Between',
+    markdown: 'Body',
+    spaceId: SPACE_ID,
+    afterPageId: 'a',
+  });
+  assert.equal(created.isError, false, created.text);
+  const page = parseResult(created.text);
+  const placed = docmost.page(page.id)?.position ?? '';
+  assert.ok(placed > 'a0aaa' && placed < 'a1aaa', placed);
+  assert.equal(docmost.requests.filter((entry) => entry.endpoint === '/pages/create').length, 1);
+
+  docmost.restoreEndpoint('/pages/info');
+  const moved = await server.call('move_page', { pageId: 'b', parentPageId: 'q1' });
+  assert.equal(moved.isError, false, moved.text);
+  assert.deepEqual(
+    { spaceId: parseResult(moved.text).spaceId, parentPageId: parseResult(moved.text).parentPageId },
+    { spaceId: OTHER_SPACE_ID, parentPageId: 'q1' },
+  );
+  assert.equal(docmost.page('b')?.parentPageId, 'q1');
 });
 
 test('delete_page moves a page and its subpages to the trash, never permanently', async (t) => {
