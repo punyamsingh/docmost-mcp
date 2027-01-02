@@ -2043,8 +2043,10 @@ const labelAlternatives = (labels: string[], exported: boolean): string =>
     .join('|');
 
 // An address in inline Markdown: what follows "](" up to a space or the ")" that ends it, with one pair of brackets
-// of its own allowed inside, and an address written out.
-const LINK_ADDRESS = /\]\((?:[^\s()]|\([^\s()]*\))*|(?:https?:\/\/|www\.)[^\s<>\]]*/gi;
+// of its own allowed inside; an address between "<" and ">", whatever kind it is; and a web or mail address
+// written out.
+const LINK_ADDRESS =
+  /\]\((?:[^\s()]|\([^\s()]*\))*|<[a-z][a-z0-9+.-]{1,31}:[^\s<>]*|(?:https?:\/\/|www\.|mailto:)[^\s<>\]]*/gi;
 
 // Tells whether a place in `text` is inside an address, where "@Name" is part of the address and not a mention or
 // text that reads like one. It is asked about places in the order they stand in the text.

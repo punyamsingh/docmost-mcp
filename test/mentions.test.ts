@@ -857,6 +857,25 @@ test('a name in a link address is not taken for the mention that follows it', as
           paragraph(link('Contact'), text(' '), mention('Alice', ALICE.id, 'm1'), mention('Alice', ALICE.id, 'm2')),
         ),
       }),
+      // The same with a mail address, between "<" and ">" and written out.
+      makePage({
+        id: 'p3',
+        markdown: '<mailto:contact+@Alice.test> or mailto:team+@Alice.test or <xmpp:room+@Alice.test>, then @Alice',
+        json: doc(
+          paragraph(link('Mail'), text(' '), mention('Alice', ALICE.id, 'm1'), mention('Alice', ALICE.id, 'm2')),
+        ),
+      }),
+      makePage({
+        id: 'p4',
+        markdown: '<mailto:contact+@Alice.test> and @Alice',
+        json: doc(
+          paragraph(
+            text('mailto:contact+@Alice.test', [{ type: 'link', attrs: { href: 'mailto:contact+@Alice.test' } }]),
+            text(' and '),
+            mention('Alice', ALICE.id),
+          ),
+        ),
+      }),
     ],
     { members: [ALICE] },
   );
@@ -864,6 +883,11 @@ test('a name in a link address is not taken for the mention that follows it', as
   const body = await bodyOf(server, 'p1');
   assert.equal(body, `[Contact](${profile}) or <${profile}>, then @[Alice].`);
   assert.equal(await bodyOf(server, 'p2'), `[Contact](${profile}) @[Alice]`);
+  assert.equal(
+    await bodyOf(server, 'p3'),
+    '<mailto:contact+@Alice.test> or mailto:team+@Alice.test or <xmpp:room+@Alice.test>, then @[Alice]',
+  );
+  assert.equal(await bodyOf(server, 'p4'), '<mailto:contact+@Alice.test> and @[Alice]');
 
   resultOf(await server.call('update_page', { pageId: 'p1', markdown: body }));
   const saved = docmost.page('p1')?.json;
