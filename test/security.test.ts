@@ -471,6 +471,13 @@ test('a session token with a line break in it is refused and not shown to the mo
   assert.equal(docmost.requests.length, 0);
 });
 
+test('a malformed session token that is not used does not stop a login by email and password', async (t) => {
+  const { server } = await startHarness(t, [], { env: { DOCMOST_AUTH_TOKEN: 'SECRETPART1\nSECRETPART2' } });
+
+  const result = await server.call('get_workspace');
+  assert.equal(result.isError, false, result.text);
+});
+
 test('a list that Docmost never ends is cut short, not asked for without end', async (t) => {
   const { docmost, server } = await startHarness(t, []);
   docmost.answerWith('/spaces', { items: [], meta: { hasNextPage: true, nextCursor: 'again' } });

@@ -238,7 +238,9 @@ const spaceOutput = spaceSchema.loose().extend({
   watching: z
     .boolean()
     .optional()
-    .describe('Whether this account watches the space. Absent when this Docmost has no space-watch API.'),
+    .describe(
+      'Whether this account watches the space. Absent when this Docmost has no space-watch API, and for a space Docmost left out of a watched list it cut short: get_workspace with that spaceId tells.',
+    ),
 });
 
 const spaceDetailsOutput = z.looseObject({

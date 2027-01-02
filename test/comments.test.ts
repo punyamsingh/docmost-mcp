@@ -509,3 +509,29 @@ test('an unknown comment or page is refused with Docmost’s reason', async (t) 
   );
   refusal(await server.call('list_comments', { pageId: 'missing' }), /Page not found/);
 });
+
+test('a backslash before @[ writes it as text in a comment, and the name is not looked up', async (t) => {
+  const { docmost, server } = await startHarness(t, [launchPage()], { members: [PRIYA] });
+  const searches = () => docmost.requests.filter((entry) => entry.endpoint === '/search/suggest').length;
+
+  resultOf(
+    await server.call('create_comment', { pageId: 'p1', text: 'Write \\@[Nobody Here], like \\@[Priya Sharma].' }),
+  );
+  assert.equal(searches(), 0);
+  assert.deepEqual(commentParagraph(docmost.comments().at(-1)?.content), [
+    text('Write @[Nobody Here], like @[Priya Sharma].'),
+  ]);
+
+  resultOf(
+    await server.call('create_comment', { pageId: 'p1', text: '\\@[Priya Sharma] is how to reach @[Priya Sharma]' }),
+  );
+  assert.deepEqual(
+    commentParagraph(docmost.comments().at(-1)?.content).map((node) => node.text ?? node.attrs?.entityId),
+    ['@[Priya Sharma] is how to reach ', PRIYA.id],
+  );
+
+  refusal(
+    await server.call('create_comment', { pageId: 'p1', text: '@[Nobody] hi' }),
+    /no member is named "Nobody"\. Nothing was posted\. To write "@\[" as text and not as a mention, put a backslash before the "@"\.$/,
+  );
+});
