@@ -781,16 +781,43 @@ export const editInPlace = (
   return { content: editedDocument, replacements: plan.replacements };
 };
 
-// @[Full Name]. The second alternative takes an "@[" that nothing closes, up to the end of its line and with no name
-// captured. Without it the search for "]" starts again from every "@[" on the line, which takes seconds on a long one.
-// "@[text](address)" and "@[text][reference]" are an "@" before a link, as on a page that thanks someone by their
-// handle, so a "]" with "(" or "[" right after it does not end a name.
-const MENTION_PATTERN = /@\[([^\]\n]+)\](?![([])|@\[[^\]\n]*(?=\n|$)/g;
+type WrittenMention = { index: number; raw: string; name?: string };
+
+const LABEL_END = /[\]\n]/g;
+
+// Every "@[" of `text` that starts a mention, in order. "@[Full Name]" has a name. An "@[" that nothing closes is
+// taken up to the end of its line, with no name. "@[text](address)" and "@[text][reference]" are an "@" before a
+// link, as on a page that thanks someone by their handle, so a "]" with "(" or "[" right after it does not end a
+// name, and that "@[" is left out, as "@[]" is.
+// The "]" or line break that ends a label is looked for once for all the "@[" before it. Looking for it again from
+// each of them takes seconds on a line that holds thousands.
+const scanMentions = (text: string): WrittenMention[] => {
+  const found: WrittenMention[] = [];
+  let end = -1;
+  let start = text.indexOf('@[');
+  while (start !== -1) {
+    const from = start + 2;
+    if (end < from) {
+      LABEL_END.lastIndex = from;
+      end = LABEL_END.exec(text)?.index ?? text.length;
+    }
+    if (text[end] !== ']') {
+      found.push({ index: start, raw: text.slice(start, end) });
+      start = text.indexOf('@[', end);
+    } else if (end > from && !'(['.includes(text[end + 1] ?? ' ')) {
+      found.push({ index: start, raw: text.slice(start, end + 1), name: text.slice(from, end) });
+      start = text.indexOf('@[', end + 1);
+    } else {
+      start = text.indexOf('@[', start + 1);
+    }
+  }
+  return found;
+};
 
 // Every @[Full Name] written in `text`: where it starts, its source and the name.
 const mentionsWritten = (text: string): { index: number; raw: string; name: string }[] =>
-  [...text.matchAll(MENTION_PATTERN)].flatMap((match) =>
-    match[1] === undefined ? [] : [{ index: match.index, raw: match[0], name: match[1] }],
+  scanMentions(text).flatMap((mention) =>
+    mention.name === undefined ? [] : [{ index: mention.index, raw: mention.raw, name: mention.name }],
   );
 const MENTION_SEARCH_LIMIT = 100;
 // After an append or prepend the live document is asked this many times, this far apart, for the text just written.
@@ -1531,7 +1558,7 @@ const parseInline = (
       const labelEnd = closingBracket(index + 1);
       // A name is read as what stands between "@[" and the first "]", so a label with a "]" inside is no member's
       // name and is not looked up. Looking each one up reads a run of nested "@[" again from every one of them.
-      // "(" or "[" after the "]" makes it a link with an "@" before it, as MENTION_PATTERN reads it.
+      // "(" or "[" after the "]" makes it a link with an "@" before it, as scanMentions reads it.
       const member =
         labelEnd !== -1 && firstCloserFrom(index + 2) === labelEnd && !'(['.includes(text[labelEnd + 1] ?? ' ')
           ? mentions.members.get(normalizeName(text.slice(index + 2, labelEnd)))
@@ -1961,18 +1988,22 @@ const sentinelMarkdown = (
   const nonce = randomUUID().replaceAll('-', '').slice(0, 12);
   const keys = new Map<string, string>();
   const tokens = new Map<string, Member>();
-  const marked = mapProse(markdown, (prose) =>
-    prose.replace(MENTION_PATTERN, (raw: string, name: string | undefined, index: number) => {
+  const marked = mapProse(markdown, (prose) => {
+    let written = '';
+    let cursor = 0;
+    for (const { index, raw, name } of scanMentions(prose)) {
       const member = name === undefined ? undefined : members.get(normalizeName(name));
       if (name === undefined || member === undefined || isEscapedAt(prose, index)) {
-        return raw;
+        continue;
       }
       const key = keys.get(normalizeName(name)) ?? `${nonce}x${keys.size}`;
       keys.set(normalizeName(name), key);
       tokens.set(key, member);
-      return `${MENTION_SENTINEL_START}${key}${MENTION_SENTINEL_END}`;
-    }),
-  );
+      written += `${prose.slice(cursor, index)}${MENTION_SENTINEL_START}${key}${MENTION_SENTINEL_END}`;
+      cursor = index + raw.length;
+    }
+    return `${written}${prose.slice(cursor)}`;
+  });
   return { markdown: marked, tokens };
 };
 
@@ -2011,6 +2042,26 @@ const labelAlternatives = (labels: string[], exported: boolean): string =>
     )
     .join('|');
 
+// An address in inline Markdown: what follows "](" up to a space or the ")" that ends it, with one pair of brackets
+// of its own allowed inside, and an address written out.
+const LINK_ADDRESS = /\]\((?:[^\s()]|\([^\s()]*\))*|(?:https?:\/\/|www\.)[^\s<>\]]*/gi;
+
+// Tells whether a place in `text` is inside an address, where "@Name" is part of the address and not a mention or
+// text that reads like one. It is asked about places in the order they stand in the text.
+const addressFinder = (text: string): ((index: number) => boolean) => {
+  const addresses = [...text.matchAll(LINK_ADDRESS)].map((match) => ({
+    start: match.index,
+    end: match.index + match[0].length,
+  }));
+  let current = 0;
+  return (index) => {
+    while ((addresses[current]?.end ?? Infinity) <= index) {
+      current += 1;
+    }
+    return (addresses[current]?.start ?? Infinity) <= index;
+  };
+};
+
 // Every place the page's text reads "@Label" for one of `labels`, in document order: the label where a mention node
 // stands, undefined where it is typed text. Docmost's Markdown export prints the two the same way.
 const mentionOccurrences = (root: EditorNode, labels: string[]): (string | undefined)[] => {
@@ -2044,8 +2095,11 @@ const mentionOccurrences = (root: EditorNode, labels: string[]): (string | undef
         run += '\n';
       }
     }
+    const inAddress = addressFinder(run);
     for (const match of run.matchAll(pattern)) {
-      occurrences.push(mentionAt.get(match.index));
+      if (!inAddress(match.index)) {
+        occurrences.push(mentionAt.get(match.index));
+      }
     }
   };
   visit(root);
@@ -2064,8 +2118,13 @@ export const applyMentionSyntax = (markdown: string, root: EditorNode): string =
   const pattern = new RegExp(`@(?:${labelAlternatives(labels, true)})`, 'g');
   let seen = 0;
   let aligned = true;
-  const marked = mapProse(markdown, (prose) =>
-    prose.replace(pattern, (raw) => {
+  const marked = mapProse(markdown, (prose) => {
+    const inAddress = addressFinder(prose);
+    return prose.replace(pattern, (raw: string, index: number) => {
+      // A link to ".../@Name" is not one of the places the editor document counts.
+      if (inAddress(index)) {
+        return raw;
+      }
       const label = occurrences[seen];
       seen += 1;
       if (label === undefined) {
@@ -2077,8 +2136,8 @@ export const applyMentionSyntax = (markdown: string, root: EditorNode): string =
         return raw;
       }
       return `@[${label}]${raw.slice(own[0].length)}`;
-    }),
-  );
+    });
+  });
   // The export and the editor document do not line up when the export prints some text differently. Then the first
   // place that reads like each mention is taken, in order.
   return aligned && seen === occurrences.length ? marked : markMentionsInOrder(markdown, carried);
@@ -2093,13 +2152,18 @@ const markMentionsInOrder = (markdown: string, labels: string[]): string => {
     // line that holds thousands of them.
     let marked = '';
     let cursor = 0;
+    const inAddress = addressFinder(prose);
     for (; next < labels.length; next += 1) {
       const label = labels[next] ?? '';
       if (pattern?.label !== label) {
         pattern = { label, find: new RegExp(`(?<![\\w@.])@${escapeRegExp(label)}(?![\\w@])`, 'g') };
       }
       pattern.find.lastIndex = cursor;
-      const match = pattern.find.exec(prose);
+      let match = pattern.find.exec(prose);
+      // A name inside a link's address is passed over: marking it would break the link and leave the mention out.
+      while (match !== null && inAddress(match.index)) {
+        match = pattern.find.exec(prose);
+      }
       if (match === null) {
         break;
       }
@@ -2247,19 +2311,21 @@ const commentLine = (line: string, members: Map<string, Member>): EditorNode[] =
   const nodes: EditorNode[] = [];
   let consumed = 0;
   for (const mention of mentionsWritten(line)) {
+    // "\@[Name]" is the text "@[Name]": the backslash is left out, and the name was not looked up.
+    if (isEscapedAt(line, mention.index)) {
+      pushText(nodes, line.slice(consumed, mention.index - 1), []);
+      consumed = mention.index;
+      continue;
+    }
     const member = members.get(normalizeName(mention.name));
     if (member === undefined) {
       continue;
     }
-    if (mention.index > consumed) {
-      nodes.push({ type: 'text', text: line.slice(consumed, mention.index) });
-    }
+    pushText(nodes, line.slice(consumed, mention.index), []);
     nodes.push(mentionNode(member));
     consumed = mention.index + mention.raw.length;
   }
-  if (consumed < line.length) {
-    nodes.push({ type: 'text', text: line.slice(consumed) });
-  }
+  pushText(nodes, line.slice(consumed), []);
   return nodes;
 };
 
@@ -3774,7 +3840,12 @@ export const createDocmostClient = (config: DocmostConfig) => {
   };
 
   const buildCommentContent = async (text: string): Promise<string> => {
-    const content = commentContent(text, await findMembers(text, 'Nothing was posted.'));
+    // A comment is plain text with no code, so a backslash is the one way to write "@[" in it as text.
+    const members = await findMembers(
+      withoutEscapedAt(text),
+      'Nothing was posted. To write "@[" as text and not as a mention, put a backslash before the "@".',
+    );
+    const content = commentContent(text, members);
     if ((content.content ?? []).length === 0) {
       throw new DocmostError('Refused: the comment text is empty. Nothing was posted.');
     }

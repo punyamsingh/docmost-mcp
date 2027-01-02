@@ -827,3 +827,52 @@ test('mentions are made from the saved page when the live document does not hold
   assert.equal(JSON.stringify(saved).includes('\uE000'), false);
   assert.ok(docmost.writes().some((write) => write.body.format === 'json' && write.body.operation === 'replace'));
 });
+
+test('a name in a link address is not taken for the mention that follows it', async (t) => {
+  const ALICE = { id: 'user-5', name: 'Alice' };
+  const profile = 'https://example.test/@Alice';
+  const link = (label: string) => text(label, [{ type: 'link', attrs: { href: profile } }]);
+  const { docmost, server } = await startHarness(
+    t,
+    [
+      makePage({
+        id: 'p1',
+        markdown: `[Contact](${profile}) or <${profile}>, then @Alice.`,
+        json: doc(
+          paragraph(
+            link('Contact'),
+            text(' or '),
+            link(profile),
+            text(', then '),
+            mention('Alice', ALICE.id),
+            text('.'),
+          ),
+        ),
+      }),
+      // The export left one of the two mentions out, so the first place that reads like one is taken: not the address.
+      makePage({
+        id: 'p2',
+        markdown: `[Contact](${profile}) @Alice`,
+        json: doc(
+          paragraph(link('Contact'), text(' '), mention('Alice', ALICE.id, 'm1'), mention('Alice', ALICE.id, 'm2')),
+        ),
+      }),
+    ],
+    { members: [ALICE] },
+  );
+
+  const body = await bodyOf(server, 'p1');
+  assert.equal(body, `[Contact](${profile}) or <${profile}>, then @[Alice].`);
+  assert.equal(await bodyOf(server, 'p2'), `[Contact](${profile}) @[Alice]`);
+
+  resultOf(await server.call('update_page', { pageId: 'p1', markdown: body }));
+  const saved = docmost.page('p1')?.json;
+  assert.deepEqual(
+    (saved?.content?.[0]?.content ?? []).flatMap((node) => (node.marks ?? []).map((mark) => mark.attrs?.href)),
+    [profile, profile],
+  );
+  assert.deepEqual(
+    mentionsIn(saved).map((node) => node.attrs?.entityId),
+    [ALICE.id],
+  );
+});

@@ -406,3 +406,33 @@ test('a mention label of backslashes is matched in the export without trying eve
   const named = doc(paragraph(text('See '), { ...stored, attrs: { ...stored.attrs, label: 'a\\.b' } }, text('.')));
   assert.equal(applyMentionSyntax('See @a\\\\\\.b.', named), 'See @[a\\.b].');
 });
+
+test('an @[ before a link is passed over once, however many stand before it', () => {
+  const nearMiss = `${'@['.repeat(SIZE)}](https://example.test)`;
+
+  assert.deepEqual(
+    timed(() => commentContent(nearMiss, members)),
+    { type: 'doc', content: plainParagraph(nearMiss) },
+  );
+  const content = timed(() => commentContent(`${nearMiss} @[Priya Sharma] \\@[Priya Sharma]`, members));
+  assert.deepEqual(
+    content.content?.[0]?.content?.map((node) => node.type),
+    ['text', 'mention', 'text'],
+  );
+});
+
+test('link addresses that nothing closes are passed over once when mentions are marked', () => {
+  const unclosed = `${']('.repeat(SIZE)} `;
+  const stored: EditorNode = {
+    type: 'mention',
+    attrs: { id: 'mention-1', label: PRIYA.name, entityType: 'user', entityId: PRIYA.id },
+  };
+
+  for (const content of [
+    [text(unclosed), stored],
+    [text(unclosed), stored, stored],
+  ]) {
+    const marked = timed(() => applyMentionSyntax(`${unclosed}@Priya Sharma`, doc({ type: 'paragraph', content })));
+    assert.equal(marked, `${unclosed}@[Priya Sharma]`);
+  }
+});
