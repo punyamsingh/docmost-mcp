@@ -406,13 +406,23 @@ const realPathOf = async (target: string): Promise<string | undefined> => {
 const isOutside = (fromFolder: string) =>
   fromFolder === '..' || fromFolder.startsWith(`..${sep}`) || isAbsolute(fromFolder);
 
+// Names Windows does not keep as written: "name:stream" is a stream of another file, a trailing dot or space is
+// dropped, and CON, NUL, COM1 and the like are devices whatever extension follows.
+export const isWindowsUnsafeName = (name: string): boolean =>
+  name.includes(':') || /[. ]$/.test(name) || /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(name);
+
 // POSIX only: Windows has no user ids, and there the profile folder's access list does this job.
 const ownedByThisUser = (stats: Stats) => typeof process.getuid !== 'function' || stats.uid === process.getuid();
 
 // A folder or .zip is read into memory whole, so its size is capped.
 const MAX_IMPORT_BYTES = 200 * 1024 * 1024;
 
-const readFolderEntries = async (folder: string, zipFolder: string, budget: { bytes: number }): Promise<ZipEntry[]> => {
+const readFolderEntries = async (
+  folder: string,
+  zipFolder: string,
+  budget: { bytes: number },
+  ownFolders: string[],
+): Promise<ZipEntry[]> => {
   const entries: ZipEntry[] = [];
   for (const item of await readdir(folder, { withFileTypes: true })) {
     const itemPath = join(folder, item.name);
@@ -421,7 +431,12 @@ const readFolderEntries = async (folder: string, zipFolder: string, budget: { by
       continue;
     }
     if (item.isDirectory()) {
-      entries.push(...(await readFolderEntries(itemPath, name, budget)));
+      // The server's own folders stay out of a folder that holds them, as they do when named directly.
+      const real = (await realPathOf(itemPath)) ?? itemPath;
+      if (ownFolders.some((own) => !isOutside(relative(own, real)))) {
+        continue;
+      }
+      entries.push(...(await readFolderEntries(itemPath, name, budget, ownFolders)));
     } else if (item.isFile()) {
       budget.bytes -= (await stat(itemPath)).size;
       if (budget.bytes < 0) {
@@ -768,7 +783,9 @@ export const editInPlace = (
 
 // @[Full Name]. The second alternative takes an "@[" that nothing closes, up to the end of its line and with no name
 // captured. Without it the search for "]" starts again from every "@[" on the line, which takes seconds on a long one.
-const MENTION_PATTERN = /@\[([^\]\n]+)\]|@\[[^\]\n]*(?=\n|$)/g;
+// "@[text](address)" and "@[text][reference]" are an "@" before a link, as on a page that thanks someone by their
+// handle, so a "]" with "(" or "[" right after it does not end a name.
+const MENTION_PATTERN = /@\[([^\]\n]+)\](?![([])|@\[[^\]\n]*(?=\n|$)/g;
 
 // Every @[Full Name] written in `text`: where it starts, its source and the name.
 const mentionsWritten = (text: string): { index: number; raw: string; name: string }[] =>
@@ -776,6 +793,9 @@ const mentionsWritten = (text: string): { index: number; raw: string; name: stri
     match[1] === undefined ? [] : [{ index: match.index, raw: match[0], name: match[1] }],
   );
 const MENTION_SEARCH_LIMIT = 100;
+// After an append or prepend the live document is asked this many times, this far apart, for the text just written.
+const MENTION_LIVE_TRIES = 3;
+const MENTION_LIVE_RETRY_MS = 400;
 const MENTION_SENTINEL_START = '\uE000';
 const MENTION_SENTINEL_END = '\uE001';
 
@@ -783,7 +803,8 @@ type Member = { id: string; name: string };
 
 type MentionContext = { members: Map<string, Member>; creatorId?: string };
 
-const normalizeName = (name: string): string => name.trim().replace(/\s+/g, ' ').toLowerCase();
+// NFC, so a name typed with combining accents matches the same name stored with composed letters.
+const normalizeName = (name: string): string => name.normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase();
 
 const mentionNode = (member: Member, creatorId?: string): EditorNode => ({
   type: 'mention',
@@ -1510,8 +1531,9 @@ const parseInline = (
       const labelEnd = closingBracket(index + 1);
       // A name is read as what stands between "@[" and the first "]", so a label with a "]" inside is no member's
       // name and is not looked up. Looking each one up reads a run of nested "@[" again from every one of them.
+      // "(" or "[" after the "]" makes it a link with an "@" before it, as MENTION_PATTERN reads it.
       const member =
-        labelEnd !== -1 && firstCloserFrom(index + 2) === labelEnd
+        labelEnd !== -1 && firstCloserFrom(index + 2) === labelEnd && !'(['.includes(text[labelEnd + 1] ?? ' ')
           ? mentions.members.get(normalizeName(text.slice(index + 2, labelEnd)))
           : undefined;
       if (member !== undefined) {
@@ -1900,10 +1922,23 @@ const mapProseLines = (lines: string[], rewrite: (prose: string) => string, dept
 const mapProse = (markdown: string, rewrite: (prose: string) => string): string =>
   mapProseLines(markdown.replaceAll('\r\n', '\n').split('\n'), rewrite).join('\n');
 
+// Whether the character at `index` is escaped: an odd number of backslashes stands right before it.
+const isEscapedAt = (text: string, index: number): boolean => {
+  let backslashes = 0;
+  while (text[index - 1 - backslashes] === '\\') {
+    backslashes += 1;
+  }
+  return backslashes % 2 === 1;
+};
+
+// "\@[Name]" is the text "@[Name]", not a mention, so the escaped "@" is taken out of what is searched for names.
+const withoutEscapedAt = (prose: string): string =>
+  prose.replace(/\\([\s\S])/g, (pair: string, escaped: string) => (escaped === '@' ? '' : pair));
+
 const collectProse = (scan: (keep: (prose: string) => string) => void): string => {
   const prose: string[] = [];
   scan((text) => {
-    prose.push(text);
+    prose.push(withoutEscapedAt(text));
     return text;
   });
   return prose.join('\n');
@@ -1927,9 +1962,9 @@ const sentinelMarkdown = (
   const keys = new Map<string, string>();
   const tokens = new Map<string, Member>();
   const marked = mapProse(markdown, (prose) =>
-    prose.replace(MENTION_PATTERN, (raw: string, name: string | undefined) => {
+    prose.replace(MENTION_PATTERN, (raw: string, name: string | undefined, index: number) => {
       const member = name === undefined ? undefined : members.get(normalizeName(name));
-      if (name === undefined || member === undefined) {
+      if (name === undefined || member === undefined || isEscapedAt(prose, index)) {
         return raw;
       }
       const key = keys.get(normalizeName(name)) ?? `${nonce}x${keys.size}`;
@@ -1965,7 +2000,13 @@ const labelAlternatives = (labels: string[], exported: boolean): string =>
     .sort((left, right) => right.length - left.length)
     .map((label) =>
       [...label]
-        .map((character) => `${exported && ASCII_PUNCTUATION.test(character) ? '\\\\?' : ''}${escapeRegExp(character)}`)
+        .map((character) =>
+          // An export writes a backslash as two. Taking one or two would let a run of them be split in many ways,
+          // which takes exponential time on a near miss.
+          exported && character === '\\'
+            ? '\\\\\\\\'
+            : `${exported && ASCII_PUNCTUATION.test(character) ? '\\\\?' : ''}${escapeRegExp(character)}`,
+        )
         .join(''),
     )
     .join('|');
@@ -2494,7 +2535,11 @@ const request = async (url: string, init: RequestInit): Promise<Response> => {
     // Following a redirect would send the request, with its password, session or file, to an address nobody set.
     response = await fetch(url, { ...init, redirect: 'manual' });
   } catch (error) {
-    const reason = error instanceof Error && error.cause instanceof Error ? error.cause.message : String(error);
+    // Only a network failure's own reason is passed on. Any other error can quote a header, and so the session.
+    const reason =
+      error instanceof Error && error.cause instanceof Error
+        ? error.cause.message
+        : `the request could not be sent (${error instanceof Error ? error.name : 'unknown error'})`;
     throw new DocmostError(`Could not reach ${url}: ${reason}`);
   }
   if (response.status >= 300 && response.status < 400) {
@@ -2718,7 +2763,15 @@ export const createDocmostClient = (config: DocmostConfig) => {
       const room = maxItems - collectedItems.length;
       collectedItems.push(...result.items.slice(0, room));
       dropped = result.items.length > room;
-      cursor = result.meta.hasNextPage ? (result.meta.nextCursor ?? undefined) : undefined;
+      const nextCursor = result.meta.hasNextPage ? (result.meta.nextCursor ?? undefined) : undefined;
+      // A server that offers another page with nothing on this one, or the same cursor twice, would be asked without
+      // end. The list stops there and is reported as cut short.
+      if (nextCursor !== undefined && (result.items.length === 0 || nextCursor === cursor)) {
+        dropped = true;
+        cursor = undefined;
+      } else {
+        cursor = nextCursor;
+      }
     } while (cursor && collectedItems.length < maxItems);
     return { items: collectedItems, complete: cursor === undefined && !dropped };
   };
@@ -3062,7 +3115,9 @@ export const createDocmostClient = (config: DocmostConfig) => {
       return positionBetween(lower, upper);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
-      throw new DocmostError(`Could not place the page between those siblings (${reason}). Nothing changed.`);
+      throw new DocmostError(
+        `Could not place the page between those siblings (${reason}). Nothing changed.${/ characters; /.test(reason) ? ' Too many pages were placed in this one gap: put the page at the end, or move one of the two neighbours first.' : ''}`,
+      );
     }
   };
 
@@ -3088,7 +3143,11 @@ export const createDocmostClient = (config: DocmostConfig) => {
     refused: string,
     stored?: Map<string, Member[]>,
   ): Promise<MentionContext | undefined> => {
-    const members = await findMembers(mentionable, refused, stored);
+    const members = await findMembers(
+      mentionable,
+      `${refused} To write "@[" as text and not as a mention, put a backslash before the "@" or put it in code.`,
+      stored,
+    );
     return members.size === 0 ? undefined : { members, creatorId: await currentAccountId() };
   };
 
@@ -3117,12 +3176,26 @@ export const createDocmostClient = (config: DocmostConfig) => {
   };
 
   // Turns the tokens just written into mention nodes. Through the live document only the blocks holding them change,
-  // merging with anyone editing. Without it, or when it does not hold the tokens yet, the saved page is rewritten
-  // from its editor JSON. It fails when the tokens are in neither, so a page is not reported as done with one left.
-  const materializeMentions = async (pageId: string, tokens: Map<string, Member>): Promise<DocmostPage> => {
+  // merging with anyone editing. `rewrite` says the call has just written the whole body: then, without the live
+  // document or when it does not hold the tokens yet, the saved page is written again from its editor JSON. After an
+  // append or prepend that would put an older copy of the page over what others wrote since, so the live document
+  // is tried again instead. It fails when a token is left, so a page is not reported as done with one in it.
+  const materializeMentions = async (
+    pageId: string,
+    tokens: Map<string, Member>,
+    rewrite: boolean,
+  ): Promise<DocmostPage> => {
     const creatorId = await currentAccountId();
-    const attempt = await openLive(pageId);
-    if ('live' in attempt) {
+    let unavailable = 'the live document did not hold the text that was just written';
+    for (let tries = 1; tries <= (rewrite ? 1 : MENTION_LIVE_TRIES); tries += 1) {
+      if (tries > 1) {
+        await sleep(MENTION_LIVE_RETRY_MS);
+      }
+      const attempt = await openLive(pageId);
+      if ('skipped' in attempt) {
+        unavailable = `the live document could not be opened (${attempt.skipped})`;
+        break;
+      }
       const { live } = attempt;
       let spliced = false;
       try {
@@ -3143,21 +3216,32 @@ export const createDocmostClient = (config: DocmostConfig) => {
         live.close();
       }
       if (spliced) {
-        return getPage(pageId);
+        // Docmost saves the live document a little later, so the time read now is already old, as after any live
+        // edit: passed back as expectedUpdatedAt it would refuse the caller's next write.
+        return { ...(await getPage(pageId)), updatedAt: null };
       }
+    }
+    if (!rewrite) {
+      throw new DocmostError(unavailable);
     }
     const editor = await post('/pages/info', { pageId }, editorPageSchema);
     const content = editor.content ?? { type: 'doc' };
     if (!hasMentionToken(content, tokens)) {
       throw new DocmostError('Docmost did not return the text that was just written');
     }
-    return toPage(
+    const rewritten = toPage(
       await post(
         '/pages/update',
         { pageId, content: spliceMentions(content, tokens, creatorId), operation: 'replace', format: 'json' },
         pageSchema,
       ),
     );
+    // Docmost can answer a content update it did not apply, so the saved page is read again before this counts as done.
+    const after = await post('/pages/info', { pageId }, editorPageSchema);
+    if (hasMentionToken(after.content ?? { type: 'doc' }, tokens)) {
+      throw new DocmostError('Docmost answered the rewrite, but the saved page still holds the placeholders');
+    }
+    return rewritten;
   };
 
   // The text is saved before its mentions are made, so a failure here comes back with the page instead of as an
@@ -3165,18 +3249,19 @@ export const createDocmostClient = (config: DocmostConfig) => {
   const withMentions = async (
     saved: DocmostPage,
     tokens: Map<string, Member> | undefined,
+    rewrite: boolean,
   ): Promise<DocmostPage & { mentionsFailed?: string }> => {
     if (tokens === undefined) {
       return saved;
     }
     try {
-      return await materializeMentions(saved.id, tokens);
+      return await materializeMentions(saved.id, tokens, rewrite);
     } catch (error) {
       const reason = (error instanceof Error ? error.message : String(error)).replace(/\.$/, '');
       const names = [...new Set([...tokens.values()].map((member) => `@[${member.name}]`))].join(', ');
       return {
         ...saved,
-        mentionsFailed: `The text was saved to page ${saved.id}, but its mentions were not made: ${reason}. A placeholder between the characters U+E000 and U+E001 stands where each of ${names} belongs. Do not repeat this call, which would write the text again: read the page and rewrite its body with update_page.`,
+        mentionsFailed: `The text was saved to page ${saved.id}, but its mentions were not made: ${reason}. A placeholder between the characters U+E000 and U+E001 stands where each of ${names} belongs. Do not repeat this call, which would write the text again. Read the page and rewrite its body with update_page; on a page whose body update_page refuses to rewrite, put each mention in by hand in Docmost.`,
       };
     }
   };
@@ -3221,7 +3306,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
         pageSchema,
       ),
     );
-    const page = await withMentions(created, prepared.splice);
+    const page = await withMentions(created, prepared.splice, true);
     if (position === undefined) {
       return page;
     }
@@ -3234,7 +3319,9 @@ export const createDocmostClient = (config: DocmostConfig) => {
         placementFailed: `The page was created at the end of its siblings and could not be moved into place: ${reason}`,
       };
     }
-    return page.mentionsFailed === undefined ? getPage(page.id) : page;
+    // The page is made and placed by now, so a failed last read must not come back as an error: the caller would
+    // create it a second time.
+    return page.mentionsFailed === undefined ? getPage(page.id).catch(() => page) : page;
   };
 
   const openLive = async (pageId: string, readOnly = false): Promise<{ live: LiveDocument } | { skipped: string }> => {
@@ -3310,8 +3397,9 @@ export const createDocmostClient = (config: DocmostConfig) => {
     const expectedTime = parseExpectedUpdatedAt(input.expectedUpdatedAt);
     const isReplace = input.markdown !== undefined && input.operation === 'replace';
     let stored: Map<string, Member[]> | undefined;
+    let currentPage: EditorPage | undefined;
     if (isReplace || expectedTime !== undefined) {
-      const currentPage = await post('/pages/info', { pageId: normalizePageReference(input.pageId) }, editorPageSchema);
+      currentPage = await post('/pages/info', { pageId: normalizePageReference(input.pageId) }, editorPageSchema);
       refuseStaleWrite(currentPage, input.expectedUpdatedAt, expectedTime);
       if (isReplace) {
         refuseLossyRewrite(currentPage);
@@ -3336,6 +3424,18 @@ export const createDocmostClient = (config: DocmostConfig) => {
       );
     }
     const prepared = await preparePageContent(input.markdown, 'Nothing changed.', stored);
+    if (prepared.splice !== undefined && !isReplace) {
+      // Docmost merges an append or prepend into the page, and its mentions are then made through the live document
+      // alone. Without it the text would be left holding placeholders, so that is found out before anything is written.
+      currentPage ??= await post('/pages/info', { pageId: normalizePageReference(input.pageId) }, editorPageSchema);
+      const attempt = await openLive(currentPage.id);
+      if ('skipped' in attempt) {
+        throw new DocmostError(
+          `Refused: this text mentions a member next to Markdown that only Docmost's own parser reads, such as a table, an image, a callout or math. On ${input.operation} the mention is then made through the page's live document, which could not be opened (${attempt.skipped}). Nothing changed. Send the mention in a call of its own, in paragraphs, lists or headings.`,
+        );
+      }
+      attempt.live.close();
+    }
     const page = toPage(
       await post(
         '/pages/update',
@@ -3350,7 +3450,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
         pageSchema,
       ),
     );
-    return withMentions(page, prepared.splice);
+    return withMentions(page, prepared.splice, isReplace);
   };
 
   const editPage = async (input: EditPageInput): Promise<EditPageResult> => {
@@ -3616,7 +3716,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
         pageSchema,
       ),
     );
-    const { mentionsFailed, ...page } = await withMentions(written, prepared.splice);
+    const { mentionsFailed, ...page } = await withMentions(written, prepared.splice, true);
     return { page, replacements, editedInPlace: false, ...(mentionsFailed === undefined ? {} : { mentionsFailed }) };
   };
 
@@ -3645,7 +3745,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
       }
       const { users = [] } = await post(
         '/search/suggest',
-        { query: name, includeUsers: true, limit: MENTION_SEARCH_LIMIT },
+        { query: name.normalize('NFC'), includeUsers: true, limit: MENTION_SEARCH_LIMIT },
         suggestSchema,
       );
       const exactMatches = users.filter((user) => normalizeName(user.name ?? '') === normalizeName(name));
@@ -3895,6 +3995,16 @@ export const createDocmostClient = (config: DocmostConfig) => {
     if (parentPage === undefined && input.spaceId === undefined && !wantsPlacement) {
       throw new DocmostError('Provide parentPageId or spaceId.');
     }
+    if (parentPage !== undefined) {
+      // Docmost before 0.96 accepts a move under the page itself or one of its subpages, which drops the whole
+      // subtree out of the sidebar. Where the ancestors cannot be read, the check is left to Docmost.
+      const ancestors = await getBreadcrumbs(parentPage.id).catch(() => []);
+      if (parentPage.id === page.id || ancestors.some((ancestor) => ancestor.id === page.id)) {
+        throw new DocmostError(
+          `Refused: ${parentPage.title ?? parentPage.id} is ${parentPage.id === page.id ? 'the page itself' : `a subpage of ${page.title ?? page.id}`}, and a page cannot be moved under itself. Nothing changed.`,
+        );
+      }
+    }
     const spaceId = parentPage?.spaceId ?? input.spaceId ?? page.spaceId;
     const explicitRoot = parentPage === undefined && input.spaceId !== undefined;
     const parentId = parentPage ? parentPage.id : explicitRoot ? null : (page.parentPageId ?? null);
@@ -3931,7 +4041,12 @@ export const createDocmostClient = (config: DocmostConfig) => {
         };
       }
     }
-    return getPage(page.id);
+    // The move is done by now, so a failed last read must not come back as an error: it answers with what was asked.
+    return getPage(page.id).catch(() => ({
+      ...page,
+      spaceId,
+      parentPageId: parentId,
+    }));
   };
 
   const deletePage = async (pageReference: string): Promise<{ page: DocmostPage; alreadyInTrash: boolean }> => {
@@ -4065,6 +4180,11 @@ export const createDocmostClient = (config: DocmostConfig) => {
   };
 
   let ownFolders: Promise<string[]> | undefined;
+  // Where this server's code and its session cache really are; no file tool reads or writes there.
+  const ownFolderPaths = (): Promise<string[]> =>
+    (ownFolders ??= Promise.all(
+      [packageRoot, dirname(config.sessionFile)].map(async (folder) => (await realPathOf(folder)) ?? folder),
+    ));
 
   /**
    * The full path of a file tool's argument, which has to lie in the files folder. Page text can steer an agent, so
@@ -4079,23 +4199,38 @@ export const createDocmostClient = (config: DocmostConfig) => {
     }
     const target = resolve(filesDir, filePath.replace(/^~(?=$|[\\/])/, homedir()));
     const refuse = (reason: string) => new DocmostError(`Refused: ${target} ${reason} ${nothing}`);
-    const [root, real] = await Promise.all([realPathOf(filesDir), realPathOf(target)]);
-    if (root === undefined || real === undefined) {
+    const outside = () =>
+      refuse(
+        `is outside ${filesDir}, the only folder this server reads and writes. Use a path in that folder, or set DOCMOST_FILES_DIR to another one.`,
+      );
+    const root = await realPathOf(filesDir);
+    if (root === undefined) {
+      throw refuse('could not be followed to a real location.');
+    }
+    // Read by name before it is followed: following a path on another machine (\\host\share) would connect to it.
+    const named = [resolve(filesDir), root]
+      .map((folder) => relative(folder, target))
+      .find((fromFolder) => !isOutside(fromFolder));
+    if (named === undefined) {
+      throw outside();
+    }
+    if (process.platform === 'win32' && named.split(sep).some(isWindowsUnsafeName)) {
+      throw refuse(
+        'has a name Windows would not keep as written: a colon, a trailing dot or space, or a device name such as NUL.',
+      );
+    }
+    const real = await realPathOf(target);
+    if (real === undefined) {
       throw refuse('could not be followed to a real location.');
     }
     const inFilesDir = relative(root, real);
     if (isOutside(inFilesDir)) {
-      throw refuse(
-        `is outside ${filesDir}, the only folder this server reads and writes. Use a path in that folder, or set DOCMOST_FILES_DIR to another one.`,
-      );
+      throw outside();
     }
     if (inFilesDir.split(sep).some((name) => name.startsWith('.'))) {
       throw refuse('has a name that starts with a dot; this server leaves hidden files and folders alone.');
     }
-    ownFolders ??= Promise.all(
-      [packageRoot, dirname(config.sessionFile)].map(async (folder) => (await realPathOf(folder)) ?? folder),
-    );
-    if ((await ownFolders).some((folder) => !isOutside(relative(folder, real)))) {
+    if ((await ownFolderPaths()).some((folder) => !isOutside(relative(folder, real)))) {
       throw refuse("is among this server's own files.");
     }
     return target;
@@ -4232,9 +4367,11 @@ export const createDocmostClient = (config: DocmostConfig) => {
     };
   };
 
-  const listWatchedSpaceIds = async (): Promise<string[] | undefined> => {
+  const listWatchedSpaceIds = async (): Promise<{ ids: string[]; complete: boolean } | undefined> => {
     try {
-      return (await post('/spaces/watched-ids', {}, watchedSpaceIdsSchema)).items;
+      const watched = await post('/spaces/watched-ids', {}, watchedSpaceIdsSchema);
+      // Docmost returns the first 250 and takes no cursor, so a list it cut short says nothing about the other spaces.
+      return { ids: watched.items, complete: !(watched.meta?.hasNextPage ?? false) };
     } catch (error) {
       // Watch state is extra detail: get_workspace must still answer when it can't be read.
       if (error instanceof MissingEndpointError || (error instanceof DocmostError && error.status === 403)) {
@@ -4245,10 +4382,13 @@ export const createDocmostClient = (config: DocmostConfig) => {
   };
 
   const listNotifications = async (type: 'direct' | 'updates' | 'all' | undefined, limit: number, cursor?: string) => {
-    const [{ items, nextCursor }, unread] = await Promise.all([
-      fetchCursorPage('/notifications', type === undefined ? {} : { type }, notificationSchema, limit, cursor),
-      post('/notifications/unread-count', {}, z.object({ count: z.number() })),
-    ]);
+    const [{ items, nextCursor }, unread] = await requireVersion(
+      '0.70',
+      Promise.all([
+        fetchCursorPage('/notifications', type === undefined ? {} : { type }, notificationSchema, limit, cursor),
+        post('/notifications/unread-count', {}, z.object({ count: z.number() })),
+      ]),
+    );
     return {
       unreadCount: unread.count,
       notifications: items.map((notification) => ({
@@ -4280,11 +4420,12 @@ export const createDocmostClient = (config: DocmostConfig) => {
   };
 
   const markNotificationsRead = async (input: { notificationIds?: string[]; all?: boolean }) => {
-    if (input.all === true) {
-      await post('/notifications/mark-all-read', {}, z.unknown().nullish());
-    } else {
-      await post('/notifications/mark-read', { notificationIds: input.notificationIds }, z.unknown().nullish());
-    }
+    await requireVersion(
+      '0.70',
+      input.all === true
+        ? post('/notifications/mark-all-read', {}, z.unknown().nullish())
+        : post('/notifications/mark-read', { notificationIds: input.notificationIds }, z.unknown().nullish()),
+    );
     return { unreadCount: (await post('/notifications/unread-count', {}, z.object({ count: z.number() }))).count };
   };
 
@@ -4304,7 +4445,10 @@ export const createDocmostClient = (config: DocmostConfig) => {
     if (spaceId !== undefined) {
       body.spaceId = spaceId;
     }
-    const { items, nextCursor } = await fetchCursorPage('/favorites', body, favoriteSchema, limit, cursor);
+    const { items, nextCursor } = await requireVersion(
+      '0.80',
+      fetchCursorPage('/favorites', body, favoriteSchema, limit, cursor),
+    );
     return {
       favorites: items.map((favorite) => {
         if (favorite.type === 'space') {
@@ -4355,29 +4499,28 @@ export const createDocmostClient = (config: DocmostConfig) => {
     const endpoint = input.favorite ? '/favorites/add' : '/favorites/remove';
     if (input.type === 'page') {
       const pageId = await resolvePageId(input.pageId ?? '');
-      await post(endpoint, { type: 'page', pageId }, z.unknown().nullish());
+      await requireVersion('0.80', post(endpoint, { type: 'page', pageId }, z.unknown().nullish()));
       return { type: 'page' as const, pageId, favorite: input.favorite };
     }
     const spaceId = input.spaceId ?? '';
-    await post(endpoint, { type: 'space', spaceId }, z.unknown().nullish());
+    await requireVersion('0.80', post(endpoint, { type: 'space', spaceId }, z.unknown().nullish()));
     return { type: 'space' as const, spaceId, favorite: input.favorite };
   };
 
   const setWatch = async (input: { pageId?: string; spaceId?: string; watching: boolean }) => {
     if (input.pageId !== undefined) {
       const pageId = await resolvePageId(input.pageId);
-      const result = await post(
-        input.watching ? '/pages/watch' : '/pages/unwatch',
-        { pageId },
-        z.object({ watching: z.boolean() }),
+      // Pages can be watched from Docmost 0.70, spaces from 0.80.
+      const result = await requireVersion(
+        '0.70',
+        post(input.watching ? '/pages/watch' : '/pages/unwatch', { pageId }, z.object({ watching: z.boolean() })),
       );
       return { pageId, watching: result.watching };
     }
     const spaceId = input.spaceId ?? '';
-    const result = await post(
-      input.watching ? '/spaces/watch' : '/spaces/unwatch',
-      { spaceId },
-      z.object({ watching: z.boolean() }),
+    const result = await requireVersion(
+      '0.80',
+      post(input.watching ? '/spaces/watch' : '/spaces/unwatch', { spaceId }, z.object({ watching: z.boolean() })),
     );
     return { spaceId, watching: result.watching };
   };
@@ -4411,7 +4554,7 @@ export const createDocmostClient = (config: DocmostConfig) => {
     }
     const response = await authorizedRequest(endpoint, { 'content-type': 'application/json' }, JSON.stringify(body));
     const contents = Buffer.from(await response.arrayBuffer());
-    let filePath = target;
+    let filePath: string;
     if (targetStats?.isDirectory() ?? /[/\\]$/.test(outputPath)) {
       const fileName = dispositionFileName(response.headers.get('content-disposition'));
       if (fileName === undefined) {
@@ -4419,6 +4562,10 @@ export const createDocmostClient = (config: DocmostConfig) => {
       }
       // Docmost names the file after the page, so the name is checked like a path the caller gave.
       filePath = await localPath(join(target, fileName), 'Nothing was written.');
+    } else {
+      // The request took time, in which a folder on the way could have been swapped for a link, so the path is
+      // followed again right before the write.
+      filePath = await localPath(outputPath, 'Nothing was written.');
     }
     await mkdir(dirname(filePath), { recursive: true });
     try {
@@ -4473,7 +4620,12 @@ export const createDocmostClient = (config: DocmostConfig) => {
       throw new DocmostError(`Refused: nothing at ${fullPath}. Nothing was created.`);
     }
     if (pathStats.isDirectory()) {
-      const entries = await readFolderEntries(fullPath, basename(fullPath), { bytes: MAX_IMPORT_BYTES });
+      const entries = await readFolderEntries(
+        fullPath,
+        basename(fullPath),
+        { bytes: MAX_IMPORT_BYTES },
+        await ownFolderPaths(),
+      );
       if (!entries.some((entry) => PAGE_IMPORT_TYPES.has(extname(entry.name).toLowerCase()))) {
         throw new DocmostError(`Refused: ${fullPath} holds no .md or .html files. Nothing was created.`);
       }

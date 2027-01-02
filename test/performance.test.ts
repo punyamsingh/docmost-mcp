@@ -14,12 +14,15 @@ const { applyMentionSyntax, commentContent, headingLine, markdownToBlocks, resto
 const SIZE = 80_000;
 const LIMIT_MS = 2000;
 
+// The time is checked when `run` throws too: a refusal that comes late is as slow as an answer that does.
 const timed = <Result>(run: () => Result): Result => {
   const started = performance.now();
-  const result = run();
-  const elapsed = performance.now() - started;
-  assert.ok(elapsed < LIMIT_MS, `took ${Math.round(elapsed)} ms, the limit is ${LIMIT_MS} ms`);
-  return result;
+  try {
+    return run();
+  } finally {
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed < LIMIT_MS, `took ${Math.round(elapsed)} ms, the limit is ${LIMIT_MS} ms`);
+  }
 };
 
 const plainParagraph = (value: string): EditorNode[] => [
@@ -378,4 +381,28 @@ test('get_page reads a page of crafted lines that holds a mention without stalli
       assert.ok(readPageResult(result.text).body.startsWith('Ask @[Priya Sharma].\n\n# x'));
     }
   }
+});
+
+test('a mention label of backslashes is matched in the export without trying every split', () => {
+  // An export writes each backslash twice. A pattern that took one or two for each needed seconds at 26 of them.
+  const label = `${'\\'.repeat(2000)}x`;
+  const stored: EditorNode = {
+    type: 'mention',
+    attrs: { id: 'mention-1', label, entityType: 'user', entityId: 'user-9', creatorId: ACCOUNT.id },
+  };
+  const root = doc(paragraph(text('See '), stored, text(' and more.')));
+
+  const nearMiss = `See @${'\\'.repeat(3999)}y and more.`;
+  assert.equal(
+    timed(() => applyMentionSyntax(nearMiss, root)),
+    nearMiss,
+  );
+
+  const exported = `See @${'\\'.repeat(4000)}x and more.`;
+  assert.equal(
+    timed(() => applyMentionSyntax(exported, root)),
+    `See @[${label}] and more.`,
+  );
+  const named = doc(paragraph(text('See '), { ...stored, attrs: { ...stored.attrs, label: 'a\\.b' } }, text('.')));
+  assert.equal(applyMentionSyntax('See @a\\\\\\.b.', named), 'See @[a\\.b].');
 });

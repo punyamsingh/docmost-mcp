@@ -117,7 +117,7 @@ jobs:
           done
           exit 1
 
-  # Builds the desktop extension from the released commit and attaches it to the release. It also runs when an
+  # Builds the desktop extension from the release's tag and attaches it to the release. It also runs when an
   # earlier run made the release and then failed, so a release is never left without its extension. The build holds
   # no token; only the steps that read and write the release do.
   extension:
@@ -128,25 +128,46 @@ jobs:
       contents: write
     env:
       VERSION: ${{ needs.publish.outputs.version }}
+      GH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-
+      # Only a 404 means there is no release. Any other failure is tried again and then fails the job, so a release
+      # is not left without its extension because GitHub could not be reached for a moment.
       - name: Check whether the release still needs its extension
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! assets=$(gh release view "v$VERSION" --json assets --jq '.assets[].name'); then
+          status=000
+          for attempt in 1 2 3 4 5; do
+            status=$(curl -sS -o release.json -w '%{http_code}' \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" || true)
+            if [ "$status" = "200" ] || [ "$status" = "404" ]; then
+              break
+            fi
+            echo "Attempt $attempt: GitHub answered $status for release v$VERSION. Retrying in 15 s."
+            sleep 15
+          done
+          if [ "$status" = "404" ]; then
             echo "There is no release v$VERSION to attach the extension to."
             echo "attach=false" >> "$GITHUB_OUTPUT"
-          elif echo "$assets" | grep -qx 'docmost-mcp.mcpb'; then
+          elif [ "$status" != "200" ]; then
+            echo "Could not read release v$VERSION: GitHub answered $status."
+            exit 1
+          elif jq -e '.assets[] | select(.name == "docmost-mcp.mcpb")' release.json > /dev/null; then
             echo "Release v$VERSION already has its extension."
             echo "attach=false" >> "$GITHUB_OUTPUT"
           else
             echo "attach=true" >> "$GITHUB_OUTPUT"
           fi
+
+      # The tag, not the commit that started this run: a later push that keeps the version must not put its own code
+      # into an earlier release.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        if: steps.release.outputs.attach == 'true'
+        with:
+          ref: refs/tags/v${{ needs.publish.outputs.version }}
+          persist-credentials: false
 
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         if: steps.release.outputs.attach == 'true'

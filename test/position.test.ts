@@ -33,3 +33,21 @@ test('position keys sort between their bounds and stay 5 to 12 characters', () =
   assert.ok(between > 'a0' && between < 'a1');
   assert.throws(() => positionBetween('a1', 'a0', HALF_SHIFT), /a1 >= a0/);
 });
+
+test('pages placed again and again in one gap still get a key that fits, with less jitter', () => {
+  // With all its room for jitter the 35th key here came out longer than the 12 characters Docmost takes.
+  let lower = 'a0aaa';
+  const upper = 'a1aaa';
+  for (let placed = 0; placed < 50; placed += 1) {
+    const key = positionBetween(lower, upper, HALF_SHIFT);
+    assert.ok(key.length >= 5 && key.length <= 12, `${key} after ${placed} pages`);
+    assert.ok(key > lower && key < upper, `${key} should sort between ${lower} and ${upper}`);
+    lower = key;
+  }
+  // No key of 12 characters is left in the gap: that is refused, not answered with a key Docmost would reject.
+  assert.throws(() => {
+    for (let placed = 0; placed < 100; placed += 1) {
+      lower = positionBetween(lower, upper, HALF_SHIFT);
+    }
+  }, /Docmost requires 5 to 12\.$/);
+});

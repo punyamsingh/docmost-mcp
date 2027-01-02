@@ -156,3 +156,67 @@ test('get_workspace still answers when the watched spaces cannot be read', async
   assert.equal(workspace.spaces[0].watching, undefined);
   assert.equal(workspace.spaces[0].name, 'General');
 });
+
+test('a watched list Docmost cut short leaves the spaces it does not name without an answer', async (t) => {
+  // Docmost returns the first 250 watched spaces and takes no cursor for the rest.
+  const { docmost, server } = await startHarness(t, [], {
+    spaces: [
+      { id: SPACE_ID, name: 'General', slug: 'general' },
+      { id: 'space-2', name: 'Second', slug: 'second' },
+    ],
+  });
+  docmost.answerWith('/spaces/watched-ids', { items: [SPACE_ID], meta: { hasNextPage: true, nextCursor: null } });
+
+  const cut = resultOf(await server.call('get_workspace'));
+  assert.deepEqual(
+    cut.spaces.map((space: { id: string; watching?: boolean }) => [space.id, space.watching]),
+    [
+      [SPACE_ID, true],
+      ['space-2', undefined],
+    ],
+  );
+
+  docmost.answerWith('/spaces/watched-ids', { items: [SPACE_ID], meta: { hasNextPage: false, nextCursor: null } });
+  const whole = resultOf(await server.call('get_workspace'));
+  assert.deepEqual(
+    whole.spaces.map((space: { id: string; watching?: boolean }) => [space.id, space.watching]),
+    [
+      [SPACE_ID, true],
+      ['space-2', false],
+    ],
+  );
+});
+
+test('a Docmost without notifications, favorites or watching gets a needs-version error', async (t) => {
+  const { docmost, server } = await startHarness(t, [makePage({ id: 'p1' })]);
+  docmost.removeEndpoints(
+    '/notifications',
+    '/notifications/unread-count',
+    '/notifications/mark-all-read',
+    '/favorites',
+    '/favorites/add',
+    '/pages/watch',
+    '/spaces/watch',
+  );
+
+  const calls: [string, Record<string, unknown>, string][] = [
+    ['list_notifications', {}, '0.70'],
+    ['mark_notifications_read', { all: true }, '0.70'],
+    ['update_page', { pageId: 'p1', watching: true }, '0.70'],
+    ['update_space', { spaceId: SPACE_ID, watching: true }, '0.80'],
+    ['list_favorites', {}, '0.80'],
+    ['update_page', { pageId: 'p1', favorite: true }, '0.80'],
+    ['update_space', { spaceId: SPACE_ID, favorite: true }, '0.80'],
+  ];
+  for (const [tool, args, version] of calls) {
+    const result = await server.call(tool, args);
+    assert.equal(result.isError, true, tool);
+    assert.match(
+      result.text,
+      new RegExp(
+        `^This needs Docmost ${version.replace('.', '\\.')} or newer \\(Docmost /\\S+ failed \\(404\\): Cannot POST `,
+      ),
+      `${tool} ${JSON.stringify(args)}`,
+    );
+  }
+});

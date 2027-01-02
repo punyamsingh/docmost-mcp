@@ -383,6 +383,7 @@ export const startFakeDocmost = async (
   const members = [{ ...ACCOUNT, email: EMAIL, role: 'owner' }, ...(options.members ?? [])];
   const missingEndpoints = new Set<string>();
   const failingEndpoints = new Map<string, { status: number; message: string }>();
+  const cannedAnswers = new Map<string, unknown>();
   let commentMarks: 'apply' | 'drop' = 'apply';
   let spaceAdmin = false;
   const createdSpaceIds = new Set<string>();
@@ -1690,6 +1691,11 @@ export const startFakeDocmost = async (
       send(response, failure.status, { message: failure.message });
       return;
     }
+    const canned = cannedAnswers.get(endpoint);
+    if (canned !== undefined) {
+      send(response, 200, { data: canned });
+      return;
+    }
     handle(endpoint, body, token, response);
   };
 
@@ -1762,6 +1768,10 @@ export const startFakeDocmost = async (
     },
     restoreEndpoint: (endpoint: string) => {
       failingEndpoints.delete(endpoint);
+    },
+    // Every request to the endpoint gets this as its data, whatever it asks for.
+    answerWith: (endpoint: string, data: unknown) => {
+      cannedAnswers.set(endpoint, data);
     },
     setImportMode: (mode: ImportMode) => {
       importMode = mode;
