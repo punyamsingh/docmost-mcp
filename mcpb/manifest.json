@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "docmost-mcp",
   "display_name": "Docmost (self-hosted)",
-  "version": "2.2.1",
+  "version": "3.0.0",
   "description": "Read, search and edit a self-hosted Docmost wiki from Claude with your own Docmost account.",
   "author": { "name": "Punyam Singh" },
   "repository": { "type": "git", "url": "https://github.com/punyamsingh/docmost-mcp" },
