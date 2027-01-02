@@ -186,3 +186,37 @@ test('a watched list Docmost cut short leaves the spaces it does not name withou
     ],
   );
 });
+
+test('a Docmost without notifications, favorites or watching gets a needs-version error', async (t) => {
+  const { docmost, server } = await startHarness(t, [makePage({ id: 'p1' })]);
+  docmost.removeEndpoints(
+    '/notifications',
+    '/notifications/unread-count',
+    '/notifications/mark-all-read',
+    '/favorites',
+    '/favorites/add',
+    '/pages/watch',
+    '/spaces/watch',
+  );
+
+  const calls: [string, Record<string, unknown>, string][] = [
+    ['list_notifications', {}, '0.70'],
+    ['mark_notifications_read', { all: true }, '0.70'],
+    ['update_page', { pageId: 'p1', watching: true }, '0.70'],
+    ['update_space', { spaceId: SPACE_ID, watching: true }, '0.80'],
+    ['list_favorites', {}, '0.80'],
+    ['update_page', { pageId: 'p1', favorite: true }, '0.80'],
+    ['update_space', { spaceId: SPACE_ID, favorite: true }, '0.80'],
+  ];
+  for (const [tool, args, version] of calls) {
+    const result = await server.call(tool, args);
+    assert.equal(result.isError, true, tool);
+    assert.match(
+      result.text,
+      new RegExp(
+        `^This needs Docmost ${version.replace('.', '\\.')} or newer \\(Docmost /\\S+ failed \\(404\\): Cannot POST `,
+      ),
+      `${tool} ${JSON.stringify(args)}`,
+    );
+  }
+});

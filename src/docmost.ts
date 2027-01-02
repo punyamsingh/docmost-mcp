@@ -4382,10 +4382,13 @@ export const createDocmostClient = (config: DocmostConfig) => {
   };
 
   const listNotifications = async (type: 'direct' | 'updates' | 'all' | undefined, limit: number, cursor?: string) => {
-    const [{ items, nextCursor }, unread] = await Promise.all([
-      fetchCursorPage('/notifications', type === undefined ? {} : { type }, notificationSchema, limit, cursor),
-      post('/notifications/unread-count', {}, z.object({ count: z.number() })),
-    ]);
+    const [{ items, nextCursor }, unread] = await requireVersion(
+      '0.70',
+      Promise.all([
+        fetchCursorPage('/notifications', type === undefined ? {} : { type }, notificationSchema, limit, cursor),
+        post('/notifications/unread-count', {}, z.object({ count: z.number() })),
+      ]),
+    );
     return {
       unreadCount: unread.count,
       notifications: items.map((notification) => ({
@@ -4417,11 +4420,12 @@ export const createDocmostClient = (config: DocmostConfig) => {
   };
 
   const markNotificationsRead = async (input: { notificationIds?: string[]; all?: boolean }) => {
-    if (input.all === true) {
-      await post('/notifications/mark-all-read', {}, z.unknown().nullish());
-    } else {
-      await post('/notifications/mark-read', { notificationIds: input.notificationIds }, z.unknown().nullish());
-    }
+    await requireVersion(
+      '0.70',
+      input.all === true
+        ? post('/notifications/mark-all-read', {}, z.unknown().nullish())
+        : post('/notifications/mark-read', { notificationIds: input.notificationIds }, z.unknown().nullish()),
+    );
     return { unreadCount: (await post('/notifications/unread-count', {}, z.object({ count: z.number() }))).count };
   };
 
@@ -4441,7 +4445,10 @@ export const createDocmostClient = (config: DocmostConfig) => {
     if (spaceId !== undefined) {
       body.spaceId = spaceId;
     }
-    const { items, nextCursor } = await fetchCursorPage('/favorites', body, favoriteSchema, limit, cursor);
+    const { items, nextCursor } = await requireVersion(
+      '0.80',
+      fetchCursorPage('/favorites', body, favoriteSchema, limit, cursor),
+    );
     return {
       favorites: items.map((favorite) => {
         if (favorite.type === 'space') {
@@ -4492,29 +4499,28 @@ export const createDocmostClient = (config: DocmostConfig) => {
     const endpoint = input.favorite ? '/favorites/add' : '/favorites/remove';
     if (input.type === 'page') {
       const pageId = await resolvePageId(input.pageId ?? '');
-      await post(endpoint, { type: 'page', pageId }, z.unknown().nullish());
+      await requireVersion('0.80', post(endpoint, { type: 'page', pageId }, z.unknown().nullish()));
       return { type: 'page' as const, pageId, favorite: input.favorite };
     }
     const spaceId = input.spaceId ?? '';
-    await post(endpoint, { type: 'space', spaceId }, z.unknown().nullish());
+    await requireVersion('0.80', post(endpoint, { type: 'space', spaceId }, z.unknown().nullish()));
     return { type: 'space' as const, spaceId, favorite: input.favorite };
   };
 
   const setWatch = async (input: { pageId?: string; spaceId?: string; watching: boolean }) => {
     if (input.pageId !== undefined) {
       const pageId = await resolvePageId(input.pageId);
-      const result = await post(
-        input.watching ? '/pages/watch' : '/pages/unwatch',
-        { pageId },
-        z.object({ watching: z.boolean() }),
+      // Pages can be watched from Docmost 0.70, spaces from 0.80.
+      const result = await requireVersion(
+        '0.70',
+        post(input.watching ? '/pages/watch' : '/pages/unwatch', { pageId }, z.object({ watching: z.boolean() })),
       );
       return { pageId, watching: result.watching };
     }
     const spaceId = input.spaceId ?? '';
-    const result = await post(
-      input.watching ? '/spaces/watch' : '/spaces/unwatch',
-      { spaceId },
-      z.object({ watching: z.boolean() }),
+    const result = await requireVersion(
+      '0.80',
+      post(input.watching ? '/spaces/watch' : '/spaces/unwatch', { spaceId }, z.object({ watching: z.boolean() })),
     );
     return { spaceId, watching: result.watching };
   };

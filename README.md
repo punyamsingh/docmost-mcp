@@ -32,7 +32,7 @@ Docmost's official MCP server and API keys are part of its paid Enterprise editi
 |---|---|
 | `get_workspace` | Returns the workspace with its member count, the account the server is signed in as with its email and role, and the spaces it can see with their ids and whether this account watches each one; with `spaceId`, returns that one space in place of the list, with its description, visibility, member count, this account's role, whether this account watches it, and its home page |
 | `list_members` | Lists the workspace's members with names, emails and roles, optionally filtered by name or email |
-| `list_notifications` | Lists this account's notifications, newest first, with how many are still unread; `type` selects direct notices, page updates, or both |
+| `list_notifications` | Lists this account's notifications, newest first, with how many are still unread, on Docmost 0.70 and newer; `type` selects direct notices, page updates, or both |
 | `mark_notifications_read` | Marks notifications read by id, or all of them whether seen or not, and returns the unread count |
 | `list_favorites` | Lists this account's favorites, newest first, on Docmost 0.80 and newer; `type` selects pages or spaces, and with `type` set `spaceId` keeps one space. Template favorites are included when Docmost returns them |
 | `create_space` | Creates a space with a name and slug; needs a workspace admin |
@@ -60,7 +60,7 @@ Docmost's official MCP server and API keys are part of its paid Enterprise editi
 
 Every tool that takes a page accepts a page id, a slug id, or the page URL copied from the browser.
 
-`list_favorites` pages with `cursor`. Docmost applies `spaceId` only when `type` is set, so a space filter needs `type` too. `update_page` and `update_space` turn `favorite` true into an add and false into a remove, and either one is safe to repeat. `watching` and `favorite` each take a call of their own, with only the page or space id, so one call makes one change.
+`list_favorites` pages with `cursor`. Docmost applies `spaceId` only when `type` is set, so a space filter needs `type` too. `update_page` and `update_space` turn `favorite` true into an add and false into a remove, and either one is safe to repeat. Watching a page needs Docmost 0.70 or newer, and watching a space or keeping favorites needs 0.80. `watching` and `favorite` each take a call of their own, with only the page or space id, so one call makes one change.
 
 Every tool except `get_page` publishes an output schema and returns its result as structured content as well as JSON text. `get_page` returns text only when it reads a page, and with `diffFrom` the diff with its counts as both, because some clients give the model just the structured half, where a page's Markdown would arrive as one escaped JSON string.
 
