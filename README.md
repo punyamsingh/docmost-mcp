@@ -62,7 +62,7 @@ Every tool that takes a page accepts a page id, a slug id, or the page URL copie
 
 `list_favorites` pages with `cursor`. Docmost applies `spaceId` only when `type` is set, so a space filter needs `type` too. `update_page` and `update_space` turn `favorite` true into an add and false into a remove, and either one is safe to repeat. `watching` and `favorite` each take a call of their own, with only the page or space id, so one call makes one change.
 
-Every tool except `get_page` publishes an output schema and returns its result as structured content as well as JSON text. `get_page` returns text only, because some clients give the model just the structured half, where a page's Markdown would arrive as one escaped JSON string.
+Every tool except `get_page` publishes an output schema and returns its result as structured content as well as JSON text. `get_page` returns text only when it reads a page, and with `diffFrom` the diff with its counts as both, because some clients give the model just the structured half, where a page's Markdown would arrive as one escaped JSON string.
 
 `get_workspace` returns at most 1000 spaces and `list_pages` at most 1000 pages; a longer list comes with a note saying it was cut short. `list_pages` with `depth` walks the sidebar one level per request and nests the result, still within that 1000-page cap. The deepest level keeps `hasChildren` and does not include another `children` array.
 
@@ -96,7 +96,7 @@ The change is made in the page's live document, like `replace_page_text`, so it 
 
 ### Comments
 
-Comment text is plain text: blank lines start new paragraphs, and `@[Full Name]` mentions the one member with that name, which notifies them. The same `@[Full Name]` in a page body, on `create_page`, `update_page` and a Markdown `replace_page_text`, mentions that member too. A name that matches no member, or several, refuses the call before anything is written. An email address, a bare `@name`, and `@[text]` inside code stay ordinary text. `get_page` renders a member mention as `@[Full Name]`, so reading a page and writing the body back keeps it. A page mention in a saved revision is a link to `/p/<slugId>`. Writing that link back does not recreate the mention, so a whole-body replace is still refused while the page holds one.
+Comment text is plain text: blank lines start new paragraphs, and `@[Full Name]` mentions the one member with that name, which notifies them. The same `@[Full Name]` in a page body, on `create_page`, `update_page` and a Markdown `replace_page_text`, mentions that member too. A name that matches no member, or several, refuses the call before anything is written. An email address, a bare `@name`, `@[text]` inside code, and an `@` before a link, as in `@[handle](https://example.com/handle)`, stay ordinary text; so does `\@[text]`, with a backslash before the `@`. A body that mentions someone is sent to Docmost as editor JSON built by the section parser below, unless it holds Markdown only Docmost's own parser reads, such as a table, an image, a callout or math. Then the mention is made in a second step, through the page's live document, and after an `append` or `prepend` through it alone: where the live document cannot be opened, such an append is refused before anything is written, because the other way to make the mention is to write the whole page again, over what others have changed since. `get_page` renders a member mention as `@[Full Name]`, so reading a page and writing the body back keeps it. A page mention in a saved revision is a link to `/p/<slugId>`. Writing that link back does not recreate the mention, so a whole-body replace is still refused while the page holds one.
 
 When a body or a section is rewritten, a name that the replaced text already mentions keeps the account that mention points to and is not looked up again, so a member who was renamed since is not swapped for someone who carries the name now. A rewrite is refused when the replaced text mentions two different members under one name, or when it adds a mention under a name whose stored account is not the member now called that.
 
@@ -105,6 +105,19 @@ A body that mentions someone and also holds Markdown only Docmost's parser reads
 An inline comment's `quote` must appear exactly once inside one paragraph or heading, without crossing a mention or sitting in a code block or on text that already has a comment. The server finds it in the page's live document and sends its position with the comment, and Docmost adds the highlight, as it does in its own editor. The server then waits up to 5 seconds for the highlight; if it doesn't appear, the comment still exists and the result says `anchored: false`.
 
 Docmost threads are one level deep, so a reply to a reply is posted in the same thread, and only a thread's top comment can be resolved. Docmost 0.98 and newer let any member resolve threads; older releases keep it for Enterprise licences, and without one the call is refused and nothing changes. Docmost 0.95 leaves an inline thread's highlight looking open after a resolve, so the server updates it through the live document; `highlightUpdated` says whether it could. Deletes are permanent and take a comment's replies with them, so deleting a thread's top comment needs `deleteReplies: true`. Docmost's API leaves a deleted comment's highlight on the page, so the server removes it through the live document; if it can't, for an account that can only comment, the result says `highlightRemoved: false`.
+
+## Upgrading from 2.x
+
+Version 3 keeps every tool and every argument of 2.2. These defaults changed:
+
+- **File tools work in one folder.** `upload_attachment`, `import_pages` and `export_pages` read and write only inside `DOCMOST_FILES_DIR`, which is `docmost-files` in the home directory unless set. Over HTTP they are off until it is set. A path outside the folder is refused.
+- **HTTP always needs a token.** `--http` does not start without `DOCMOST_MCP_TOKEN` of at least 16 characters, on `127.0.0.1` too, and a request from another web origin is refused.
+- **`.env` is read only in a clone.** The npm package, the Docker image and the desktop extension take their settings from the environment.
+- **Redirects are not followed.** `DOCMOST_URL` has to be the address that serves Docmost, with `https://` when Docmost redirects `http://` to it.
+- **`@[Full Name]` in a page body is a mention.** A name that matches no member refuses the write; write `\@[text]` or use code for the text itself. `get_page` prints a member mention as `@[Full Name]`, where 2.2 printed `@Full Name`, and a page that holds member mentions can now be rewritten.
+- **Links go to `http`, `https`, `mailto` and `tel` addresses or to paths.** A link with another scheme is written as its text.
+- **`export_pages` is marked as destructive**, since it can overwrite a file, so a client may ask before it runs.
+- **The Docker image runs as the `node` user**, so a mounted folder has to be writable by it.
 
 ## Requirements
 
@@ -222,6 +235,7 @@ Set `DOCMOST_READ_ONLY=true` to offer only the tools that leave Docmost unchange
 ## Limitations
 
 - No tools for permissions.
+- A page can be placed between the same two siblings a few dozen times in a row. Docmost keeps each page's place as a key of at most 12 characters, and every page put into one gap needs a longer key, so after that the placement is refused and nothing changes; put the page at the end, or move one of the two neighbours first.
 - Mentions in pages and comments are looked up through Docmost's people search, 100 people at a time; when 100 or more people match a name, uniqueness can't be confirmed and the mention is refused. Whether Docmost notifies the member about a page-body mention written this way needs a check on a live 0.97 or 0.98 server: the mention is a real editor node with `creatorId` set, and Docmost queues that notification when it saves the collaborative document, only for someone who was not already mentioned and is not the author.
 - `delete_comment` checks a thread for replies just before deleting it. A reply posted in the moment between that check and the delete is deleted with the thread, because Docmost's delete can't be made conditional.
 - The HTTP transport is stateless: it keeps no MCP sessions, so it sends no server-initiated notifications and serves no `GET` stream.

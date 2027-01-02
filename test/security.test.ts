@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { rmSync, symlinkSync } from 'node:fs';
 import { cp, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, truncate, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,8 +11,12 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { SPACE_ID, makePage, startFakeDocmost } from './fake-docmost.ts';
+import { SPACE_ID, makePage, readZip, startFakeDocmost } from './fake-docmost.ts';
 import { connectHttpClient, makeTempDir, runHttpServer, startHarness, startServer } from './helpers.ts';
+
+const { isWindowsUnsafeName } = createRequire(import.meta.url)(
+  '../build/docmost.js',
+) as typeof import('../src/docmost.ts');
 
 const TOKEN = 'test-token-0123456789';
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -230,6 +236,19 @@ test("the server's own files stay out of reach when the files folder holds them"
   assert.match(upload.text, /is among this server's own files\. Nothing was uploaded\.$/);
   assert.equal(docmost.uploads().length, 0);
 
+  // A folder that holds the cache is imported without it.
+  await writeFile(join(filesDir, 'notes.md'), '# Notes');
+  const imported = await server.call('import_pages', { path: '.', spaceId: SPACE_ID });
+  assert.equal(imported.isError, false, imported.text);
+  const [task] = docmost.fileTasks();
+  assert.ok(task);
+  const entries = readZip(task.zip);
+  assert.ok(typeof entries !== 'string', String(entries));
+  assert.deepEqual(
+    entries.map((entry) => entry.name.split('/').slice(1).join('/')),
+    ['notes.md'],
+  );
+
   const envFile = join(REPO_ROOT, 'written-by-export.env');
   const exported = await packaged.call('export_pages', { pageId: 'p1', format: 'markdown', outputPath: envFile });
   assert.equal(exported.isError, true);
@@ -324,8 +343,10 @@ test('the session file is private, and a link planted at its path is replaced, n
     assert.equal((await stat(folder)).mode & 0o777, 0o700);
   }
 
+  // The link leads to a session Docmost still accepts, so only the rule against links keeps it from being used.
+  const session = await readFile(sessionFile, 'utf8');
   const victim = join(await makeTempDir(t, 'docmost-mcp-victim-'), 'victim.json');
-  await writeFile(victim, 'untouched');
+  await writeFile(victim, session);
   await rm(sessionFile);
   try {
     await symlink(victim, sessionFile);
@@ -339,7 +360,7 @@ test('the session file is private, and a link planted at its path is replaced, n
   const result = await second.call('get_workspace');
   assert.equal(result.isError, false, result.text);
   assert.equal(docmost.requests.filter((entry) => entry.endpoint === '/auth/login').length, loginsBefore + 1);
-  assert.equal(await readFile(victim, 'utf8'), 'untouched');
+  assert.equal(await readFile(victim, 'utf8'), session);
   assert.equal((await lstat(sessionFile)).isFile(), true);
 });
 
@@ -379,4 +400,84 @@ test('an installed package does not read a .env file from its own folder', async
     JSON.stringify(result.content),
     /Missing DOCMOST_URL, DOCMOST_EMAIL, DOCMOST_PASSWORD\. Pass them as env vars in your MCP client config\. For an account/,
   );
+});
+
+test('a path outside the files folder is refused by its name, before anything follows it', async (t) => {
+  const { docmost, server, outside } = await filesHarness(t);
+  // A link to nowhere cannot be followed. A path through it that is refused as outside was never followed at all,
+  // which is what keeps a path on another machine (\\host\share) from being connected to.
+  await linkFolder(join(outside, 'missing'), join(outside, 'dangling'));
+  const paths = [join(outside, 'dangling', 'x.md')];
+  if (process.platform === 'win32') {
+    paths.push('\\\\127.0.0.1\\docmost-mcp-no-such-share\\x.md');
+  }
+  for (const path of paths) {
+    const upload = await server.call('upload_attachment', { pageId: 'p1', filePath: path });
+    assert.equal(upload.isError, true, path);
+    assert.match(upload.text, /is outside .* Nothing was uploaded\.$/, path);
+    const written = await server.call('export_pages', { pageId: 'p1', format: 'markdown', outputPath: path });
+    assert.equal(written.isError, true, path);
+    assert.match(written.text, /is outside .* Nothing was written\.$/, path);
+  }
+  assert.equal(docmost.uploads().length, 0);
+  assert.equal(docmost.requests.filter((entry) => entry.endpoint === '/pages/export').length, 0);
+});
+
+test('a folder swapped for a link while Docmost answers does not take the export out', async (t) => {
+  const { docmost, server, filesDir, outside } = await filesHarness(t);
+  await mkdir(join(filesDir, 'race'));
+  docmost.onRequest((request) => {
+    if (request.endpoint === '/pages/export') {
+      rmSync(join(filesDir, 'race'), { recursive: true });
+      symlinkSync(outside, join(filesDir, 'race'), 'junction');
+    }
+  });
+
+  const written = await server.call('export_pages', { pageId: 'p1', format: 'markdown', outputPath: 'race/out.md' });
+  assert.equal(written.isError, true, written.text);
+  assert.match(written.text, /is outside .* Nothing was written\.$/);
+  assert.deepEqual(await readdir(outside), []);
+});
+
+test('names Windows would not keep as written are refused there', async (t) => {
+  for (const name of ['notes.md:stream', 'a:b', 'trail.', 'trail ', 'NUL', 'con.md', 'COM1', 'lpt9.txt']) {
+    assert.equal(isWindowsUnsafeName(name), true, name);
+  }
+  for (const name of ['notes.md', 'console.md', 'nulls', 'com10.txt', 'a.b.c', 'two words.md']) {
+    assert.equal(isWindowsUnsafeName(name), false, name);
+  }
+  if (process.platform !== 'win32') {
+    return;
+  }
+  const { server, filesDir } = await filesHarness(t);
+  for (const outputPath of ['notes.md:stream', 'NUL', 'sub./out.md']) {
+    const written = await server.call('export_pages', { pageId: 'p1', format: 'markdown', outputPath });
+    assert.equal(written.isError, true, outputPath);
+    assert.match(written.text, /has a name Windows would not keep as written/, outputPath);
+  }
+  assert.deepEqual(await readdir(filesDir), []);
+});
+
+test('a session token with a line break in it is refused and not shown to the model', async (t) => {
+  // Sent as a header, such a token fails with an error that quotes the whole header.
+  const { docmost, server } = await startHarness(t, [], {
+    env: { DOCMOST_AUTH_TOKEN: 'SECRETPART1\nSECRETPART2', DOCMOST_EMAIL: '', DOCMOST_PASSWORD: '' },
+  });
+
+  const result = await server.call('get_workspace');
+  assert.equal(result.isError, true);
+  assert.match(result.text, /DOCMOST_AUTH_TOKEN holds a space, a line break or another character/);
+  assert.equal(result.text.includes('SECRETPART'), false);
+  assert.equal(docmost.requests.length, 0);
+});
+
+test('a list that Docmost never ends is cut short, not asked for without end', async (t) => {
+  const { docmost, server } = await startHarness(t, []);
+  docmost.answerWith('/spaces', { items: [], meta: { hasNextPage: true, nextCursor: 'again' } });
+
+  const result = await server.call('get_workspace');
+  assert.equal(result.isError, false, result.text);
+  assert.deepEqual(JSON.parse(result.text).spaces, []);
+  assert.match(JSON.parse(result.text).note, /the rest were not fetched/);
+  assert.equal(docmost.requests.filter((entry) => entry.endpoint === '/spaces').length, 1);
 });
